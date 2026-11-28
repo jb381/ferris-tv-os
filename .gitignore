@@ -1,0 +1,7 @@
+/target
+/build
+*.apk
+*.idsig
+*.jks
+*.keystore
+.DS_Store

@@ -1,0 +1,55 @@
+name: Build & Release APKs
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchains (ARMv7 + ARM64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: armv7-linux-androideabi,aarch64-linux-android
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK & NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android platform 30, build-tools & NDK
+        run: |
+          sdkmanager "platforms;android-30" "build-tools;34.0.0" "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Build APKs (universal, armv7, arm64)
+        run: |
+          chmod +x scripts/build-apk.sh
+          ./scripts/build-apk.sh --abi universal --out build/rust-tv-home-universal.apk
+          ./scripts/build-apk.sh --abi armv7     --out build/rust-tv-home-armeabi-v7a.apk
+          ./scripts/build-apk.sh --abi arm64     --out build/rust-tv-home-arm64-v8a.apk
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-tv-home-apks
+          path: build/rust-tv-home-*.apk
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: build/rust-tv-home-*.apk
+          generate_release_notes: true

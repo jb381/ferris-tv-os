@@ -1,0 +1,26 @@
+[package]
+name = "rust-tv-home"
+version = "0.3.0"
+edition = "2021"
+description = "Ultra-minimal, zero-Java, zero-tracking, OpenGL ES 2.0 Android TV launcher written in pure Rust"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/jb381/rust-tv-home"
+
+[lib]
+name = "rust_tv_home"
+crate-type = ["cdylib"]
+
+[dependencies]
+android-activity = { version = "0.6", features = ["native-activity"] }
+fontdue = "0.9"
+jni = "0.21"
+libc = "0.2"
+ndk-sys = "0.6"
+png = "0.17"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
