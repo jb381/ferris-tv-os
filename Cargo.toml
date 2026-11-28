@@ -1,6 +1,6 @@
 [package]
 name = "ferris-tv-os"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2021"
 description = "FerrisTV OS — ultra-minimal, zero-Java, zero-tracking, OpenGL ES 2.0 Android TV shell written in pure Rust"
 license = "MIT OR Apache-2.0"

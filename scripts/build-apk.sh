@@ -94,7 +94,13 @@ build_target() {
     cd "$CRATE_DIR"
     eval "export CARGO_TARGET_${env_triple}_LINKER=\"$NDK_BIN/${clang_prefix}30-clang\""
     eval "export CARGO_TARGET_${env_triple}_AR=\"$NDK_BIN/llvm-ar\""
-    cargo build --release --target "$rust_triple"
+    if [[ "$rust_triple" == aarch64-linux-android ]]; then
+      cargo rustc --locked --release --target "$rust_triple" -- \
+        -C link-arg=-Wl,-z,max-page-size=16384 \
+        -C link-arg=-Wl,-z,common-page-size=16384
+    else
+      cargo build --locked --release --target "$rust_triple"
+    fi
   )
 }
 
@@ -138,13 +144,24 @@ with zipfile.ZipFile(apk_path, "a") as z:
 PY
 
 echo "=== Aligning & Signing APK ==="
-"$BT/zipalign" -f -p 4 "$BUILD/unaligned.apk" "$BUILD/aligned.apk"
+ZIPALIGN_HELP="$("$BT/zipalign" 2>&1 || true)"
+if [[ "$ZIPALIGN_HELP" == *"-P"* ]]; then
+  ALIGN_ARGS=(-P 16 4)
+else
+  # Older SDKs can align every uncompressed ZIP entry to 16 KB.
+  ALIGN_ARGS=(16384)
+fi
+"$BT/zipalign" -f "${ALIGN_ARGS[@]}" "$BUILD/unaligned.apk" "$BUILD/aligned.apk"
 
 KEYSTORE="${KEYSTORE_PATH:-$ROOT/build/debug-ferristv.jks}"
 KEYPASS="${KEYSTORE_PASS:-ferristv123}"
 ALIAS="${KEY_ALIAS:-ferristv}"
 
 if [[ ! -f "$KEYSTORE" ]]; then
+  if [[ -n "${KEYSTORE_PATH:-}" ]]; then
+    echo "Signing keystore does not exist: $KEYSTORE" >&2
+    exit 1
+  fi
   keytool -genkeypair -noprompt \
     -keystore "$KEYSTORE" \
     -storepass "$KEYPASS" \
@@ -162,5 +179,6 @@ fi
   --out "$OUT_APK" \
   "$BUILD/aligned.apk"
 
+"$BT/zipalign" -c "${ALIGN_ARGS[@]}" "$OUT_APK"
 "$BT/apksigner" verify --verbose "$OUT_APK" | head -n 6
 ls -lh "$OUT_APK"

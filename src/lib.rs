@@ -5,9 +5,8 @@ mod gpu_ui;
 use android_activity::input::{InputEvent, KeyAction, Keycode};
 use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
 use android_bridge::{
-    clear_window_background, discover_hdmi_inputs, get_files_dir, launch_action, launch_component,
-    launch_hdmi_input, list_launcher_packages, load_apps, open_app_info, uninstall_package,
-    HdmiInput, TvApp,
+    discover_hdmi_inputs, get_files_dir, launch_action, launch_component, launch_hdmi_input,
+    load_app_artwork, load_apps, open_app_info, uninstall_package, HdmiInput, TvApp,
 };
 use gles::{log_info, EGLNativeWindowType};
 use gpu_ui::{
@@ -15,13 +14,13 @@ use gpu_ui::{
     QuickAction, APP_COLS,
 };
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-const SPLASH_DURATION: Duration = Duration::from_millis(950);
 const GLIDE_DURATION: Duration = Duration::from_millis(120);
 
-fn local_clock_and_date() -> (String, String, i32) {
+fn local_clock_and_date() -> (String, String, Duration) {
     unsafe {
         let mut now: libc::time_t = 0;
         libc::time(&mut now);
@@ -36,7 +35,11 @@ fn local_clock_and_date() -> (String, String, i32) {
         let wday = wdays.get(tm.tm_wday as usize).copied().unwrap_or("Day");
         let mon = months.get(tm.tm_mon as usize).copied().unwrap_or("Mon");
         let date = format!("{}, {} {}", wday, mon, tm.tm_mday);
-        (clock, date, tm.tm_min)
+        (
+            clock,
+            date,
+            Duration::from_secs((60 - tm.tm_sec.clamp(0, 59)) as u64),
+        )
     }
 }
 
@@ -78,7 +81,10 @@ fn read_status_badge() -> String {
         });
 
     match (avail_mb > 0, uptime_str) {
-        (true, Some(up)) => format!("{} MB free / {:.1} GB  ·  {}  ·  GLES2", avail_mb, total_gb, up),
+        (true, Some(up)) => format!(
+            "{} MB free / {:.1} GB  ·  {}  ·  GLES2",
+            avail_mb, total_gb, up
+        ),
         (true, None) => format!("{} MB free / {:.1} GB  ·  GLES2", avail_mb, total_gb),
         (false, _) => "Pure Rust  ·  GLES2  ·  Offline".to_string(),
     }
@@ -101,7 +107,7 @@ fn save_hidden_apps(path: Option<&PathBuf>, hidden: &HashSet<String>) {
     let Some(p) = path else { return };
     let mut sorted: Vec<&str> = hidden.iter().map(|s| s.as_str()).collect();
     sorted.sort_unstable();
-    let _ = std::fs::write(p, sorted.join("\n"));
+    save_preference(p, &sorted.join("\n"));
 }
 
 fn load_pinned_apps(path: Option<&PathBuf>) -> Vec<String> {
@@ -120,7 +126,14 @@ fn load_pinned_apps(path: Option<&PathBuf>) -> Vec<String> {
 
 fn save_pinned_apps(path: Option<&PathBuf>, pinned: &[String]) {
     let Some(p) = path else { return };
-    let _ = std::fs::write(p, pinned.join("\n"));
+    save_preference(p, &pinned.join("\n"));
+}
+
+fn save_preference(path: &Path, contents: &str) {
+    let tmp = path.with_extension("tmp");
+    if let Err(error) = std::fs::write(&tmp, contents).and_then(|_| std::fs::rename(&tmp, path)) {
+        log_info(&format!("Could not save {}: {error}", path.display()));
+    }
 }
 
 fn sort_apps_with_pins(apps: &mut [TvApp], pinned: &[String]) {
@@ -183,7 +196,7 @@ fn build_context_modal(
                     ));
                 } else {
                     options.push((
-                        format!("Pin {} to Top", app.label),
+                        format!("Pin {}", app.label),
                         ModalAction::PinApp {
                             package: app.package.clone(),
                             label: app.label.clone(),
@@ -283,13 +296,13 @@ impl FocusGlide {
 
 #[no_mangle]
 fn android_main(app: AndroidApp) {
+    let started = Instant::now();
     let files_dir = get_files_dir(&app).map(PathBuf::from);
     let hidden_path = files_dir.as_ref().map(|d| d.join("hidden_apps.txt"));
     let pinned_path = files_dir.as_ref().map(|d| d.join("pinned_apps.txt"));
 
     let mut hidden_apps = load_hidden_apps(hidden_path.as_ref());
     let mut pinned_apps = load_pinned_apps(pinned_path.as_ref());
-    let mut pinned_set: HashSet<String> = pinned_apps.iter().cloned().collect();
 
     let mut hdmi_inputs = discover_hdmi_inputs(&app, 2);
     for h in &hdmi_inputs {
@@ -299,8 +312,34 @@ fn android_main(app: AndroidApp) {
         ));
     }
     let mut quick_items = build_quick_items(&hdmi_inputs);
-    let mut apps = load_apps(&app, &hidden_apps);
+    let mut apps = match load_apps(&app, &hidden_apps) {
+        Some(apps) => {
+            let old_len = pinned_apps.len();
+            pinned_apps.retain(|pkg| apps.iter().any(|app| app.package == *pkg));
+            if old_len != pinned_apps.len() {
+                save_pinned_apps(pinned_path.as_ref(), &pinned_apps);
+            }
+            apps
+        }
+        None => Vec::new(),
+    };
+    let mut pinned_set: HashSet<String> = pinned_apps.iter().cloned().collect();
     sort_apps_with_pins(&mut apps, &pinned_apps);
+
+    let (artwork_request, artwork_work) = mpsc::channel::<TvApp>();
+    let (artwork_result, artwork_ready) = mpsc::channel();
+    let artwork_app = app.clone();
+    let waker = app.create_waker();
+    std::thread::spawn(move || {
+        while let Ok(item) = artwork_work.recv() {
+            let image = load_app_artwork(&artwork_app, &item);
+            if artwork_result.send((item, image)).is_err() {
+                break;
+            }
+            waker.wake();
+        }
+    });
+    let mut artwork_pending = HashSet::new();
 
     let mut gpu: Option<GpuRenderer> = None;
     let mut apps_dirty = true;
@@ -309,38 +348,41 @@ fn android_main(app: AndroidApp) {
     let mut modal: Option<ModalMenu> = None;
 
     let mut window_ready = false;
-    let mut bg_cleared = false;
     let mut needs_redraw = true;
     let mut should_quit = false;
-    let mut last_min: i32 = -1;
+    let (mut clock_str, mut date_str, next_minute) = local_clock_and_date();
+    let mut clock_deadline = Instant::now() + next_minute;
+    let mut retry_window: Option<Instant> = None;
+    let mut first_frame = true;
     let mut status_badge = read_status_badge();
     let mut toast: Option<(String, Instant)> = None;
-    let mut splash_start: Option<Instant> = None;
-    let mut splash_done = false;
-
     while !should_quit {
-        let animating = window_ready && (!splash_done || glide.is_animating());
-        let poll_timeout = if animating {
-            Duration::from_millis(16)
-        } else {
-            Duration::from_millis(250)
-        };
+        let was_animating = glide.started_at.is_some();
+        let mut deadline = retry_window;
+        if window_ready {
+            deadline = Some(deadline.map_or(clock_deadline, |retry| retry.min(clock_deadline)));
+            if let Some((_, since)) = &toast {
+                deadline = deadline.map(|deadline| deadline.min(*since + Duration::from_secs(2)));
+            }
+            if was_animating {
+                deadline = deadline
+                    .map(|deadline| deadline.min(Instant::now() + Duration::from_millis(16)));
+            }
+        }
+        let timeout = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
 
-        app.poll_events(Some(poll_timeout), |event| match event {
+        app.poll_events(timeout, |event| match event {
             PollEvent::Main(main_event) => match main_event {
                 MainEvent::InitWindow { .. } => {
                     if let Some(win) = app.native_window() {
                         let ptr = win.ptr().as_ptr() as EGLNativeWindowType;
-                        let w = win.width();
-                        let h = win.height();
-                        if let Some(ref mut g) = gpu {
-                            window_ready = g.rebind_window(ptr, w, h);
-                        } else {
-                            gpu = GpuRenderer::new(ptr, w, h);
-                            window_ready = gpu.is_some();
+                        if !gpu.as_mut().is_some_and(|g| g.rebind_window(ptr, win.width(), win.height())) {
+                            gpu = None;
+                            gpu = GpuRenderer::new(ptr, win.width(), win.height());
                             apps_dirty = true;
-                            splash_start = Some(Instant::now());
                         }
+                        window_ready = gpu.is_some();
+                        retry_window = (!window_ready).then(|| Instant::now() + Duration::from_secs(1));
                         needs_redraw = true;
                     }
                 }
@@ -348,20 +390,17 @@ fn android_main(app: AndroidApp) {
                     if let Some(ref mut g) = gpu {
                         g.detach_window();
                     }
+                    retry_window = None;
                     window_ready = false;
                 }
                 MainEvent::WindowResized { .. } | MainEvent::RedrawNeeded { .. } => {
                     if let (Some(win), Some(ref mut g)) = (app.native_window(), &mut gpu) {
-                        window_ready = g.rebind_window(
-                            win.ptr().as_ptr() as EGLNativeWindowType,
-                            win.width(),
-                            win.height(),
-                        );
+                        g.resize(win.width(), win.height());
                     }
                     needs_redraw = true;
                 }
-                MainEvent::Resume { .. } | MainEvent::GainedFocus => {
-                    status_badge = read_status_badge();
+                MainEvent::GainedFocus => {
+                    clock_deadline = Instant::now();
                     toast = None;
 
                     // Auto-refresh HDMI inputs when returning Home (e.g. plugged in console/laptop)
@@ -377,34 +416,30 @@ fn android_main(app: AndroidApp) {
                         glide.snap_to(focus_rect_for(focus, quick_items.len()));
                     }
 
-                    // Auto-refresh installed apps if any package was added or uninstalled
-                    let mut cur_pkgs: Vec<String> =
-                        apps.iter().map(|a| a.package.clone()).collect();
-                    cur_pkgs.sort_unstable();
-                    let fresh_pkgs = list_launcher_packages(&app, &hidden_apps);
-                    if fresh_pkgs != cur_pkgs {
-                        apps = load_apps(&app, &hidden_apps);
-                        // Prune uninstalled packages from pinned list
-                        let installed_set: HashSet<&str> =
-                            apps.iter().map(|a| a.package.as_str()).collect();
-                        let old_pin_len = pinned_apps.len();
-                        pinned_apps.retain(|p| installed_set.contains(p.as_str()));
-                        if pinned_apps.len() != old_pin_len {
-                            pinned_set = pinned_apps.iter().cloned().collect();
-                            save_pinned_apps(pinned_path.as_ref(), &pinned_apps);
-                        }
-                        sort_apps_with_pins(&mut apps, &pinned_apps);
-                        apps_dirty = true;
-                        if apps.is_empty() {
-                            if matches!(focus, FocusZone::Apps(_)) {
-                                focus = FocusZone::Quick(0);
+                    if let Some(mut fresh) = load_apps(&app, &hidden_apps) {
+                        sort_apps_with_pins(&mut fresh, &pinned_apps);
+                        if fresh != apps {
+                            if let FocusZone::Apps(index) = focus {
+                                focus = if fresh.is_empty() {
+                                    FocusZone::Quick(0)
+                                } else {
+                                    let new_index = apps.get(index)
+                                        .and_then(|selected| fresh.iter().position(|a| a.package == selected.package))
+                                        .unwrap_or_else(|| index.min(fresh.len() - 1));
+                                    FocusZone::Apps(new_index)
+                                };
                             }
-                        } else if let FocusZone::Apps(i) = focus {
-                            if i >= apps.len() {
-                                focus = FocusZone::Apps(apps.len() - 1);
+                            let old_len = pinned_apps.len();
+                            pinned_apps.retain(|pkg| fresh.iter().any(|app| app.package == *pkg));
+                            if old_len != pinned_apps.len() {
+                                pinned_set = pinned_apps.iter().cloned().collect();
+                                save_pinned_apps(pinned_path.as_ref(), &pinned_apps);
                             }
+                            apps = fresh;
+                            apps_dirty = true;
+                            modal = None;
+                            glide.snap_to(focus_rect_for(focus, quick_items.len()));
                         }
-                        glide.snap_to(focus_rect_for(focus, quick_items.len()));
                     }
                     needs_redraw = true;
                 }
@@ -431,9 +466,8 @@ fn android_main(app: AndroidApp) {
                                                 | Keycode::Info
                                                 | Keycode::Back
                                         ) {
-                                            if !splash_done {
-                                                splash_done = true;
-                                                needs_redraw = true;
+                                            if key.repeat_count() > 0 && !matches!(code, Keycode::DpadLeft |
+                                                Keycode::DpadRight | Keycode::DpadUp | Keycode::DpadDown) {
                                                 return InputStatus::Handled;
                                             }
 
@@ -475,11 +509,9 @@ fn android_main(app: AndroidApp) {
                                                                             ),
                                                                             Instant::now(),
                                                                         ));
-                                                                        launch_component(
-                                                                            &app,
-                                                                            &t.package,
-                                                                            &t.activity,
-                                                                        );
+                                                                        if !launch_component(&app, t) {
+                                                                            toast = Some((format!("Could not open {}", t.label), Instant::now()));
+                                                                        }
                                                                     }
                                                                 }
                                                                 ModalAction::PinApp {
@@ -496,15 +528,10 @@ fn android_main(app: AndroidApp) {
                                                                             pinned_path.as_ref(),
                                                                             &pinned_apps,
                                                                         );
-                                                                        apps = load_apps(
-                                                                            &app,
-                                                                            &hidden_apps,
-                                                                        );
                                                                         sort_apps_with_pins(
                                                                             &mut apps,
                                                                             &pinned_apps,
                                                                         );
-                                                                        apps_dirty = true;
                                                                         if let Some(new_idx) = apps
                                                                             .iter()
                                                                             .position(|a| {
@@ -542,15 +569,10 @@ fn android_main(app: AndroidApp) {
                                                                         pinned_path.as_ref(),
                                                                         &pinned_apps,
                                                                     );
-                                                                    apps = load_apps(
-                                                                        &app,
-                                                                        &hidden_apps,
-                                                                    );
                                                                     sort_apps_with_pins(
                                                                         &mut apps,
                                                                         &pinned_apps,
                                                                     );
-                                                                    apps_dirty = true;
                                                                     if let Some(new_idx) = apps
                                                                         .iter()
                                                                         .position(|a| {
@@ -597,15 +619,10 @@ fn android_main(app: AndroidApp) {
                                                                                 pinned_path.as_ref(),
                                                                                 &pinned_apps,
                                                                             );
-                                                                            apps = load_apps(
-                                                                                &app,
-                                                                                &hidden_apps,
-                                                                            );
                                                                             sort_apps_with_pins(
                                                                                 &mut apps,
                                                                                 &pinned_apps,
                                                                             );
-                                                                            apps_dirty = true;
                                                                             if let Some(new_idx) =
                                                                                 apps.iter().position(
                                                                                     |a| {
@@ -633,29 +650,30 @@ fn android_main(app: AndroidApp) {
                                                                     package,
                                                                     label,
                                                                 } => {
-                                                                    uninstall_package(&app, &package);
-                                                                    toast = Some((
-                                                                        format!(
-                                                                            "Uninstall {}...",
-                                                                            label
-                                                                        ),
-                                                                        Instant::now(),
-                                                                    ));
+                                                                    let message = if uninstall_package(&app, &package) {
+                                                                        format!("Confirm uninstall for {label}")
+                                                                    } else {
+                                                                        format!("Could not uninstall {label}")
+                                                                    };
+                                                                    toast = Some((message, Instant::now()));
                                                                 }
                                                                 ModalAction::AppInfo(pkg) => {
-                                                                    open_app_info(&app, &pkg);
+                                                                    if !open_app_info(&app, &pkg) {
+                                                                        toast = Some(("Could not open App Info".into(), Instant::now()));
+                                                                    }
                                                                 }
                                                                 ModalAction::HideApp {
                                                                     package,
                                                                     label,
                                                                 } => {
+                                                                    if pinned_set.remove(&package) {
+                                                                        pinned_apps.retain(|p| p != &package);
+                                                                        save_pinned_apps(pinned_path.as_ref(), &pinned_apps);
+                                                                    }
+                                                                    apps.retain(|a| a.package != package);
                                                                     hidden_apps.insert(package);
                                                                     save_hidden_apps(
                                                                         hidden_path.as_ref(),
-                                                                        &hidden_apps,
-                                                                    );
-                                                                    apps = load_apps(
-                                                                        &app,
                                                                         &hidden_apps,
                                                                     );
                                                                     sort_apps_with_pins(
@@ -689,10 +707,7 @@ fn android_main(app: AndroidApp) {
                                                                         hidden_path.as_ref(),
                                                                         &hidden_apps,
                                                                     );
-                                                                    apps = load_apps(
-                                                                        &app,
-                                                                        &hidden_apps,
-                                                                    );
+                                                                    if let Some(fresh) = load_apps(&app, &hidden_apps) { apps = fresh; }
                                                                     sort_apps_with_pins(
                                                                         &mut apps,
                                                                         &pinned_apps,
@@ -711,10 +726,7 @@ fn android_main(app: AndroidApp) {
                                                                         discover_hdmi_inputs(&app, 2);
                                                                     quick_items =
                                                                         build_quick_items(&hdmi_inputs);
-                                                                    apps = load_apps(
-                                                                        &app,
-                                                                        &hidden_apps,
-                                                                    );
+                                                                    if let Some(fresh) = load_apps(&app, &hidden_apps) { apps = fresh; }
                                                                     sort_apps_with_pins(
                                                                         &mut apps,
                                                                         &pinned_apps,
@@ -771,7 +783,7 @@ fn android_main(app: AndroidApp) {
                                                 Keycode::DpadDown => match focus {
                                                     FocusZone::Quick(i) if !apps.is_empty() => {
                                                         focus =
-                                                            FocusZone::Apps(i.min(apps.len() - 1));
+                                                            FocusZone::Apps(i.min(APP_COLS - 1).min(apps.len() - 1));
                                                     }
                                                     FocusZone::Apps(i) => {
                                                         let next = i + APP_COLS;
@@ -810,31 +822,14 @@ fn android_main(app: AndroidApp) {
                                                                     ),
                                                                     Instant::now(),
                                                                 ));
-                                                                match &item.action {
-                                                                    QuickAction::DirectHdmi {
-                                                                        id,
-                                                                        ..
-                                                                    } => {
-                                                                        launch_hdmi_input(&app, id);
-                                                                    }
-                                                                    QuickAction::Inputs => {
-                                                                        launch_action(
-                                                                            &app,
-                                                                            "com.android.tv.action.VIEW_INPUTS",
-                                                                        );
-                                                                    }
-                                                                    QuickAction::Picture => {
-                                                                        launch_action(
-                                                                            &app,
-                                                                            "android.settings.DISPLAY_SETTINGS",
-                                                                        );
-                                                                    }
-                                                                    QuickAction::Settings => {
-                                                                        launch_action(
-                                                                            &app,
-                                                                            "android.settings.SETTINGS",
-                                                                        );
-                                                                    }
+                                                                let opened = match &item.action {
+                                                                    QuickAction::DirectHdmi { id, .. } => launch_hdmi_input(&app, id),
+                                                                    QuickAction::Inputs => launch_action(&app, "com.android.tv.action.VIEW_INPUTS"),
+                                                                    QuickAction::Picture => launch_action(&app, "android.settings.DISPLAY_SETTINGS"),
+                                                                    QuickAction::Settings => launch_action(&app, "android.settings.SETTINGS"),
+                                                                };
+                                                                if !opened {
+                                                                    toast = Some((format!("Could not open {}", item.title), Instant::now()));
                                                                 }
                                                             }
                                                         }
@@ -847,11 +842,9 @@ fn android_main(app: AndroidApp) {
                                                                     ),
                                                                     Instant::now(),
                                                                 ));
-                                                                launch_component(
-                                                                    &app,
-                                                                    &target.package,
-                                                                    &target.activity,
-                                                                );
+                                                                if !launch_component(&app, target) {
+                                                                    toast = Some((format!("Could not open {}", target.label), Instant::now()));
+                                                                }
                                                             }
                                                         }
                                                     }
@@ -898,69 +891,91 @@ fn android_main(app: AndroidApp) {
             _ => {}
         });
 
-        if window_ready && !splash_done {
-            if let (Some(start), Some(ref mut g)) = (splash_start, &mut gpu) {
-                let elapsed = start.elapsed();
-                if elapsed < SPLASH_DURATION {
-                    let progress =
-                        (elapsed.as_secs_f32() / SPLASH_DURATION.as_secs_f32()).clamp(0.0, 1.0);
-                    g.render_splash(progress);
-                    if !bg_cleared {
-                        clear_window_background(&app);
-                        bg_cleared = true;
-                    }
-                    continue;
-                } else {
-                    splash_done = true;
-                    needs_redraw = true;
-                }
+        if should_quit {
+            break;
+        }
+        if retry_window.is_some_and(|at| Instant::now() >= at) {
+            if let Some(win) = app.native_window() {
+                gpu = GpuRenderer::new(
+                    win.ptr().as_ptr() as EGLNativeWindowType,
+                    win.width(),
+                    win.height(),
+                );
+                window_ready = gpu.is_some();
+                retry_window = (!window_ready).then(|| Instant::now() + Duration::from_secs(1));
+                needs_redraw = true;
+                apps_dirty = true;
+            } else {
+                retry_window = None;
             }
         }
 
-        let (clock_str, date_str, cur_min) = local_clock_and_date();
-        if cur_min != last_min {
-            last_min = cur_min;
+        if Instant::now() >= clock_deadline {
+            let (clock, date, next_minute) = local_clock_and_date();
+            clock_str = clock;
+            date_str = date;
+            clock_deadline = Instant::now() + next_minute;
             status_badge = read_status_badge();
             needs_redraw = true;
         }
-        if let Some((_, t0)) = &toast {
-            if t0.elapsed() > Duration::from_secs(2) {
-                toast = None;
-                needs_redraw = true;
-            }
+        if toast
+            .as_ref()
+            .is_some_and(|(_, since)| since.elapsed() >= Duration::from_secs(2))
+        {
+            toast = None;
+            needs_redraw = true;
         }
 
-        let gliding = glide.is_animating();
-        if window_ready && splash_done && (needs_redraw || gliding) {
-            if let Some(ref mut g) = gpu {
+        if window_ready {
+            if let Some(ref mut renderer) = gpu {
                 if apps_dirty {
-                    g.sync_app_textures(&mut apps);
+                    renderer.retain_app_textures(&apps);
                     apps_dirty = false;
                 }
-                let t0 = Instant::now();
-                let toast_str = toast.as_ref().map(|(s, _)| s.as_str());
-                let cur_rect = glide.current();
-                g.render(
-                    &quick_items,
-                    &apps,
-                    &pinned_set,
-                    focus,
-                    cur_rect,
-                    &clock_str,
-                    &date_str,
-                    &status_badge,
-                    toast_str,
-                    modal.as_ref(),
-                );
-                if !bg_cleared {
-                    clear_window_background(&app);
-                    bg_cleared = true;
+                for (item, image) in artwork_ready.try_iter() {
+                    artwork_pending.remove(&item);
+                    if apps.contains(&item) {
+                        renderer.upload_app_artwork(item, image);
+                        needs_redraw = true;
+                    }
                 }
-                let ms = t0.elapsed().as_secs_f32() * 1000.0;
-                if !gliding {
-                    log_info(&format!("GPU frame rendered in {:.2} ms", ms));
+                let gliding = glide.is_animating();
+                if needs_redraw || was_animating || gliding {
+                    let rendered = renderer.render(
+                        &quick_items,
+                        &apps,
+                        &pinned_set,
+                        focus,
+                        glide.current(),
+                        &clock_str,
+                        &date_str,
+                        &status_badge,
+                        toast.as_ref().map(|(message, _)| message.as_str()),
+                        modal.as_ref(),
+                    );
+                    if let Err(error) = rendered {
+                        log_info(&format!(
+                            "EGL swap failed (0x{error:x}); recreating Home renderer"
+                        ));
+                        gpu = None;
+                        window_ready = false;
+                        retry_window = Some(Instant::now() + Duration::from_millis(100));
+                        continue;
+                    }
+                    if first_frame {
+                        log_info(&format!(
+                            "First Home frame submitted in {} ms",
+                            started.elapsed().as_millis()
+                        ));
+                        first_frame = false;
+                    }
+                    needs_redraw = false;
                 }
-                needs_redraw = false;
+                for item in &apps {
+                    if !renderer.has_app_artwork(item) && artwork_pending.insert(item.clone()) {
+                        let _ = artwork_request.send(item.clone());
+                    }
+                }
             }
         }
     }

@@ -37,6 +37,7 @@ impl FocusRect {
     }
 }
 
+#[derive(Clone)]
 pub struct DownloadProgress {
     pub entry_id: String,
     pub stage: String,
@@ -68,12 +69,17 @@ pub struct AppActionModal {
 pub const KB_ROWS: [&[&str]; 4] = [
     &["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "_"],
     &["q", "w", "e", "r", "t", "y", "u", "i", "o", "p", "/", "."],
-    &["a", "s", "d", "f", "g", "h", "j", "k", "l", "DEL", "CLR", ""],
-    &["z", "x", "c", "v", "b", "n", "m", "ADD", "CANCEL", "", "", ""],
+    &[
+        "a", "s", "d", "f", "g", "h", "j", "k", "l", "DEL", "CLR", "",
+    ],
+    &[
+        "z", "x", "c", "v", "b", "n", "m", "ADD", "CANCEL", "", "", "",
+    ],
 ];
 
 pub struct AddRepoModal {
     pub input: String,
+    pub error: Option<&'static str>,
     pub row: usize,
     pub col: usize,
 }
@@ -234,6 +240,7 @@ void main() {
 "#;
 
 struct TextTex {
+    used: u64,
     tex: GLuint,
     w: f32,
     h: f32,
@@ -283,6 +290,7 @@ pub struct StoreRenderer {
     ferris_tex: Option<(GLuint, f32, f32)>,
     check_tex: GLuint,
     repo_icons: HashMap<String, GLuint>,
+    text_use: u64,
     text_cache: HashMap<(bool, u16, String), TextTex>,
 }
 
@@ -293,6 +301,11 @@ fn compile_shader(ty: GLenum, src: &str) -> GLuint {
         let ptr = cstr.as_ptr();
         glShaderSource(s, 1, &ptr, std::ptr::null());
         glCompileShader(s);
+        let mut ok = 0;
+        glGetShaderiv(s, GL_COMPILE_STATUS, &mut ok);
+        if ok == 0 {
+            log_info("Shader compile failed!");
+        }
         s
     }
 }
@@ -307,6 +320,11 @@ fn link_program(vert_src: &str, frag_src: &str) -> GLuint {
         let attr = CString::new("a_pos").unwrap();
         glBindAttribLocation(prog, 0, attr.as_ptr());
         glLinkProgram(prog);
+        let mut ok = 0;
+        glGetProgramiv(prog, GL_LINK_STATUS, &mut ok);
+        if ok == 0 {
+            log_info("Program link failed!");
+        }
         glDeleteShader(vs);
         glDeleteShader(fs);
         prog
@@ -319,6 +337,10 @@ fn uloc(prog: GLuint, name: &str) -> GLint {
 }
 
 fn upload_rgba_texture(w: u32, h: u32, data: &[u8]) -> GLuint {
+    upload_texture(w, h, GL_RGBA, data)
+}
+
+fn upload_texture(w: u32, h: u32, format: GLenum, data: &[u8]) -> GLuint {
     unsafe {
         let mut tex: GLuint = 0;
         glGenTextures(1, &mut tex);
@@ -331,11 +353,11 @@ fn upload_rgba_texture(w: u32, h: u32, data: &[u8]) -> GLuint {
         glTexImage2D(
             GL_TEXTURE_2D,
             0,
-            GL_RGBA as GLint,
+            format as GLint,
             w as GLsizei,
             h as GLsizei,
             0,
-            GL_RGBA,
+            format,
             GL_UNSIGNED_BYTE,
             data.as_ptr() as *const c_void,
         );
@@ -358,6 +380,17 @@ fn decode_embedded_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
 
 impl StoreRenderer {
     pub fn new(win_ptr: EGLNativeWindowType, win_w: i32, win_h: i32) -> Option<Self> {
+        let font_reg = load_system_font(&[
+            "/system/fonts/Roboto-Regular.ttf",
+            "/system/fonts/NotoSans-Regular.ttf",
+            "/system/fonts/DroidSans.ttf",
+        ])?;
+        let font_bold = load_system_font(&[
+            "/system/fonts/Roboto-Bold.ttf",
+            "/system/fonts/Roboto-Medium.ttf",
+            "/system/fonts/Roboto-Regular.ttf",
+        ])?;
+
         unsafe {
             let display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
             if display == EGL_NO_DISPLAY {
@@ -388,21 +421,25 @@ impl StoreRenderer {
             if eglChooseConfig(display, attribs.as_ptr(), &mut config, 1, &mut num_cfg) == 0
                 || num_cfg == 0
             {
+                eglTerminate(display);
                 return None;
             }
             let ctx_attribs = [EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE];
             let context = eglCreateContext(display, config, EGL_NO_CONTEXT, ctx_attribs.as_ptr());
             if context == EGL_NO_CONTEXT {
+                eglTerminate(display);
                 return None;
             }
             let surface = eglCreateWindowSurface(display, config, win_ptr, std::ptr::null());
             if surface == EGL_NO_SURFACE {
                 eglDestroyContext(display, context);
+                eglTerminate(display);
                 return None;
             }
             if eglMakeCurrent(display, surface, surface, context) == 0 {
                 eglDestroySurface(display, surface);
                 eglDestroyContext(display, context);
+                eglTerminate(display);
                 return None;
             }
             eglSwapInterval(display, 1);
@@ -410,30 +447,19 @@ impl StoreRenderer {
             glEnable(GL_BLEND);
             glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
             glEnableVertexAttribArray(0);
-            glVertexAttribPointer(
-                0,
-                2,
-                GL_FLOAT,
-                0,
-                0,
-                QUAD_VERTS.as_ptr() as *const c_void,
-            );
+            glVertexAttribPointer(0, 2, GL_FLOAT, 0, 0, QUAD_VERTS.as_ptr() as *const c_void);
 
             let bg_p = link_program(VERT_SRC, BG_FRAG_SRC);
             let rect_p = link_program(VERT_SRC, RECT_FRAG_SRC);
             let tex_p = link_program(VERT_SRC, TEX_FRAG_SRC);
 
-            let font_reg = load_system_font(&[
-                "/system/fonts/Roboto-Regular.ttf",
-                "/system/fonts/NotoSans-Regular.ttf",
-                "/system/fonts/DroidSans.ttf",
-            ])?;
-            let font_bold = load_system_font(&[
-                "/system/fonts/Roboto-Bold.ttf",
-                "/system/fonts/Roboto-Medium.ttf",
-                "/system/fonts/Roboto-Regular.ttf",
-            ])?;
-
+            if [bg_p, rect_p, tex_p].contains(&0) {
+                eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+                eglDestroySurface(display, surface);
+                eglDestroyContext(display, context);
+                eglTerminate(display);
+                return None;
+            }
             let ferris_tex = decode_embedded_png(FERRIS_PNG_BYTES)
                 .map(|(w, h, rgba)| (upload_rgba_texture(w, h, &rgba), w as f32, h as f32));
             let check_tex = build_checkmark_texture();
@@ -474,6 +500,7 @@ impl StoreRenderer {
                 ferris_tex,
                 check_tex,
                 repo_icons: HashMap::new(),
+                text_use: 0,
                 text_cache: HashMap::with_capacity(140),
             })
         }
@@ -484,6 +511,14 @@ impl StoreRenderer {
         if let Some(old) = self.repo_icons.insert(entry_id, tex) {
             unsafe {
                 glDeleteTextures(1, &old);
+            }
+        }
+    }
+
+    pub fn remove_icon(&mut self, entry_id: &str) {
+        if let Some(texture) = self.repo_icons.remove(entry_id) {
+            unsafe {
+                glDeleteTextures(1, &texture);
             }
         }
     }
@@ -516,6 +551,11 @@ impl StoreRenderer {
         }
     }
 
+    pub fn resize(&mut self, width: i32, height: i32) {
+        self.surface_w = width.max(1);
+        self.surface_h = height.max(1);
+    }
+
     pub fn detach_window(&mut self) {
         unsafe {
             eglMakeCurrent(self.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
@@ -538,28 +578,23 @@ impl StoreRenderer {
         status_msg: &str,
         add_modal: Option<&AddRepoModal>,
         action_modal: Option<&AppActionModal>,
-    ) {
+    ) -> Result<(), EGLint> {
         let modal_open = add_modal.is_some() || action_modal.is_some();
         if self.surface == EGL_NO_SURFACE {
-            return;
+            return Err(0x300D); // EGL_BAD_SURFACE
         }
         unsafe {
             glViewport(0, 0, self.surface_w, self.surface_h);
             glClearColor(0.032, 0.035, 0.044, 1.0);
             glClear(GL_COLOR_BUFFER_BIT);
             glEnableVertexAttribArray(0);
-            glVertexAttribPointer(
-                0,
-                2,
-                GL_FLOAT,
-                0,
-                0,
-                QUAD_VERTS.as_ptr() as *const c_void,
-            );
+            glVertexAttribPointer(0, 2, GL_FLOAT, 0, 0, QUAD_VERTS.as_ptr() as *const c_void);
+            glDisable(GL_BLEND);
             glUseProgram(self.bg_prog.prog);
             glUniform4f(self.bg_prog.u_rect, 0.0, 0.0, WIDTH, HEIGHT);
             glUniform2f(self.bg_prog.u_screen, WIDTH, HEIGHT);
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            glEnable(GL_BLEND);
         }
 
         // Clean editorial header (no pill clutter)
@@ -591,12 +626,22 @@ impl StoreRenderer {
             [0.98, 0.98, 0.99, 1.0],
         );
 
-        let installed_count = catalog.iter().filter(|c| c.installed_version.is_some()).count();
+        let installed_count = catalog
+            .iter()
+            .filter(|c| c.installed_version.is_some())
+            .count();
         let meta = format!(
             "GitHub Releases  ·  {}  ·  {} installed",
             abi_label, installed_count
         );
-        self.draw_text(&meta, title_x, top_y + 40.0, 17.5, false, [0.50, 0.54, 0.62, 1.0]);
+        self.draw_text(
+            &meta,
+            title_x,
+            top_y + 40.0,
+            17.5,
+            false,
+            [0.50, 0.54, 0.62, 1.0],
+        );
 
         // Right-aligned quiet top action pills (only crisp white when focused)
         let top_btns = [("+ Add Repo", 1348.0, 244.0), ("Refresh", 1612.0, 212.0)];
@@ -668,7 +713,16 @@ impl StoreRenderer {
             // 96x96 rounded app artwork on left
             let ix = x + 28.0;
             let iy = y + (card_h - 96.0) * 0.5;
-            self.draw_rect(ix, iy, 96.0, 96.0, 22.0, 0.0, [0.13, 0.14, 0.18, 1.0], [0.0; 4]);
+            self.draw_rect(
+                ix,
+                iy,
+                96.0,
+                96.0,
+                22.0,
+                0.0,
+                [0.13, 0.14, 0.18, 1.0],
+                [0.0; 4],
+            );
 
             if item.use_ferris_icon {
                 if let Some((ftex, fw, fh)) = self.ferris_tex {
@@ -789,21 +843,28 @@ impl StoreRenderer {
                         format!(
                             "Installed v{}  ·  Latest {}",
                             inst.trim_start_matches('v'),
-                            item.latest_tag.as_deref().unwrap_or("")
+                            item.latest_tag().unwrap_or("")
                         )
                     } else {
                         format!("{}  ·  v{}", item.repo, inst.trim_start_matches('v'))
                     }
-                } else if item.apk_size > 0 {
+                } else if item.apk_size() > 0 {
                     format!(
                         "{}  ·  {:.1} MB",
                         item.repo,
-                        item.apk_size as f64 / (1024.0 * 1024.0)
+                        item.apk_size() as f64 / (1024.0 * 1024.0)
                     )
                 } else {
                     item.repo.clone()
                 };
-                self.draw_text(&truncate(&sub, 48), tx, y + 106.0, 16.0, false, [0.44, 0.49, 0.58, 1.0]);
+                self.draw_text(
+                    &truncate(&sub, 48),
+                    tx,
+                    y + 106.0,
+                    16.0,
+                    false,
+                    [0.44, 0.49, 0.58, 1.0],
+                );
 
                 // Right-side bold action CTA pill (high contrast!)
                 let btn_w = 152.0;
@@ -872,7 +933,7 @@ impl StoreRenderer {
                         0.0,
                         [1.0, 1.0, 1.0, 1.0],
                     );
-                    if let Some(ref lat) = item.latest_tag {
+                    if let Some(lat) = item.latest_tag() {
                         let (vt, vw, vh) = self.get_or_build_text(&truncate(lat, 12), 15.0, false);
                         self.draw_tex(
                             vt,
@@ -902,7 +963,7 @@ impl StoreRenderer {
                         0.0,
                         btext,
                     );
-                    if let Some(ref lat) = item.latest_tag {
+                    if let Some(lat) = item.latest_tag() {
                         let (vt, vw, vh) = self.get_or_build_text(&truncate(lat, 12), 15.0, false);
                         self.draw_tex(
                             vt,
@@ -999,7 +1060,15 @@ impl StoreRenderer {
             "D-PAD Navigate   ·   OK Install / Manage   ·   MENU Options   ·   BACK Exit"
         };
         let (ht, hw, hh) = self.get_or_build_text(hint, 17.0, false);
-        self.draw_tex(ht, WIDTH - 96.0 - hw, 999.0, hw, hh, 0.0, [0.38, 0.42, 0.50, 1.0]);
+        self.draw_tex(
+            ht,
+            WIDTH - 96.0 - hw,
+            999.0,
+            hw,
+            hh,
+            0.0,
+            [0.38, 0.42, 0.50, 1.0],
+        );
 
         if let Some(m) = add_modal {
             self.draw_add_modal(m);
@@ -1008,12 +1077,24 @@ impl StoreRenderer {
         }
 
         unsafe {
-            eglSwapBuffers(self.display, self.surface);
+            if eglSwapBuffers(self.display, self.surface) == 0 {
+                return Err(eglGetError());
+            }
         }
+        Ok(())
     }
 
     fn draw_action_modal(&mut self, modal: &AppActionModal) {
-        self.draw_rect(0.0, 0.0, WIDTH, HEIGHT, 0.0, 0.0, [0.02, 0.025, 0.035, 0.80], [0.0; 4]);
+        self.draw_rect(
+            0.0,
+            0.0,
+            WIDTH,
+            HEIGHT,
+            0.0,
+            0.0,
+            [0.02, 0.025, 0.035, 0.80],
+            [0.0; 4],
+        );
         let row_h = 62.0;
         let row_gap = 12.0;
         let mw = 580.0;
@@ -1075,13 +1156,30 @@ impl StoreRenderer {
             self.draw_rect(ox, oy, ow, row_h, 14.0, 0.0, fill, [0.0; 4]);
             let (lt, lw, lh) = self.get_or_build_text(&opt.label, 21.0, sel);
             let _ = lw;
-            self.draw_tex(lt, ox + 26.0, oy + (row_h - lh) * 0.5, lw, lh, 0.0, text_col);
+            self.draw_tex(
+                lt,
+                ox + 26.0,
+                oy + (row_h - lh) * 0.5,
+                lw,
+                lh,
+                0.0,
+                text_col,
+            );
             oy += row_h + row_gap;
         }
     }
 
     fn draw_add_modal(&mut self, modal: &AddRepoModal) {
-        self.draw_rect(0.0, 0.0, WIDTH, HEIGHT, 0.0, 0.0, [0.02, 0.025, 0.035, 0.80], [0.0; 4]);
+        self.draw_rect(
+            0.0,
+            0.0,
+            WIDTH,
+            HEIGHT,
+            0.0,
+            0.0,
+            [0.02, 0.025, 0.035, 0.80],
+            [0.0; 4],
+        );
         let mw = 1040.0;
         let mh = 510.0;
         let mx = (WIDTH - mw) * 0.5;
@@ -1105,7 +1203,9 @@ impl StoreRenderer {
             [0.98, 0.98, 1.0, 1.0],
         );
         self.draw_text(
-            "Enter owner/repo (example: videolan/vlc-android)",
+            modal
+                .error
+                .unwrap_or("Enter owner/repo (example: videolan/vlc-android)"),
             mx + 40.0,
             my + 70.0,
             18.0,
@@ -1124,7 +1224,14 @@ impl StoreRenderer {
             [0.24, 0.30, 0.42, 1.0],
         );
         let disp = format!("github.com/{}_", modal.input);
-        self.draw_text(&disp, mx + 60.0, my + 129.0, 24.0, true, [0.96, 0.97, 1.0, 1.0]);
+        self.draw_text(
+            &disp,
+            mx + 60.0,
+            my + 129.0,
+            24.0,
+            true,
+            [0.96, 0.97, 1.0, 1.0],
+        );
 
         let key_w = 72.0;
         let key_h = 62.0;
@@ -1144,7 +1251,11 @@ impl StoreRenderer {
                 } else {
                     key_w
                 };
-                let adj_x = if label == "CANCEL" { x + key_w + gap } else { x };
+                let adj_x = if label == "CANCEL" {
+                    x + key_w + gap
+                } else {
+                    x
+                };
                 let sel = modal.row == r && modal.col == c;
                 let (fill, text_col) = if sel {
                     ([0.97, 0.98, 1.0, 1.0], [0.05, 0.06, 0.08, 1.0])
@@ -1215,19 +1326,29 @@ impl StoreRenderer {
 
     fn get_or_build_text(&mut self, text: &str, size: f32, bold: bool) -> (GLuint, f32, f32) {
         let key = (bold, (size * 2.0) as u16, text.to_string());
-        if let Some(entry) = self.text_cache.get(&key) {
+        self.text_use += 1;
+        if let Some(entry) = self.text_cache.get_mut(&key) {
+            entry.used = self.text_use;
             return (entry.tex, entry.w, entry.h);
         }
-        if self.text_cache.len() > 240 {
-            let old: Vec<GLuint> = self.text_cache.values().map(|v| v.tex).collect();
-            self.text_cache.clear();
-            unsafe {
-                if !old.is_empty() {
-                    glDeleteTextures(old.len() as GLsizei, old.as_ptr());
+        if self.text_cache.len() >= 240 {
+            let oldest = self
+                .text_cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.used)
+                .map(|(key, _)| key.clone());
+            if let Some(entry) = oldest.and_then(|key| self.text_cache.remove(&key)) {
+                unsafe {
+                    glDeleteTextures(1, &entry.tex);
                 }
             }
         }
-        let font = if bold { &self.font_bold } else { &self.font_reg };
+
+        let font = if bold {
+            &self.font_bold
+        } else {
+            &self.font_reg
+        };
         let glyphs: Vec<(fontdue::Metrics, Vec<u8>)> =
             text.chars().map(|ch| font.rasterize(ch, size)).collect();
         let mut total_w: f32 = 0.0;
@@ -1247,7 +1368,7 @@ impl StoreRenderer {
         let w = (total_w.ceil() as i32 + 4).max(2) as usize;
         let h = (max_ascent + max_descent + 4).max(2) as usize;
         let baseline = max_ascent + 2;
-        let mut rgba = vec![0u8; w * h * 4];
+        let mut ink = vec![0u8; w * h * 2];
         let mut pen_x: f32 = 2.0;
         for (m, bmp) in &glyphs {
             let gx = pen_x.round() as i32 + m.xmin;
@@ -1267,19 +1388,16 @@ impl StoreRenderer {
                     if cov == 0 {
                         continue;
                     }
-                    let idx = (dy as usize * w + dx as usize) * 4;
-                    rgba[idx] = 255;
-                    rgba[idx + 1] = 255;
-                    rgba[idx + 2] = 255;
-                    if cov > rgba[idx + 3] {
-                        rgba[idx + 3] = cov;
-                    }
+                    let idx = (dy as usize * w + dx as usize) * 2;
+                    ink[idx] = 255;
+                    ink[idx + 1] = ink[idx + 1].max(cov);
                 }
             }
             pen_x += m.advance_width;
         }
-        let tex = upload_rgba_texture(w as u32, h as u32, &rgba);
+        let tex = upload_texture(w as u32, h as u32, GL_LUMINANCE_ALPHA, &ink);
         let entry = TextTex {
+            used: self.text_use,
             tex,
             w: w as f32,
             h: h as f32,
@@ -1309,20 +1427,9 @@ impl StoreRenderer {
 
 impl Drop for StoreRenderer {
     fn drop(&mut self) {
+        // Destroying the context releases its textures and programs even if it
+        // was detached or lost. glDelete* would require a current context.
         unsafe {
-            if let Some((t, _, _)) = self.ferris_tex {
-                glDeleteTextures(1, &t);
-            }
-            glDeleteTextures(1, &self.check_tex);
-            for t in self.repo_icons.values() {
-                glDeleteTextures(1, t);
-            }
-            for v in self.text_cache.values() {
-                glDeleteTextures(1, &v.tex);
-            }
-            glDeleteProgram(self.bg_prog.prog);
-            glDeleteProgram(self.rect_prog.prog);
-            glDeleteProgram(self.tex_prog.prog);
             eglMakeCurrent(self.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
             if self.surface != EGL_NO_SURFACE {
                 eglDestroySurface(self.display, self.surface);

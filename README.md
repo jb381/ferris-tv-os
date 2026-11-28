@@ -4,18 +4,16 @@ An ultra-minimal, **100% pure-Rust** shell / home launcher and companion GitHub 
 
 - **Zero Java / Kotlin / Flutter / DEX bytecode** (`android:hasCode="false"` — just a native Rust `cdylib` inside an APK)
 - **100% offline home shell** — `ferris-tv-os` requests **zero Internet permission** (only `QUERY_ALL_PACKAGES` & `REQUEST_DELETE_PACKAGES`)
-- **653 KB** (`armeabi-v7a`) / **865 KB** (`arm64-v8a`) / **1.5 MB** universal APK — loads Android's native system Roboto fonts at runtime
-- **~3 ms/frame** on a budget 2 GB Realtek/Mali TV with **60 FPS cubic focus-glide** animations and **0.0% idle CPU**
+- **Sub-1 MB per ABI** with Android’s built-in system fonts
+- **Event-driven rendering** with cubic D-pad focus animations. Home draws immediately and loads app artwork in the background.
 - **Harmonized borderless tvOS design** across both **FerrisTV OS** and **Ferris Store**
-- **Live HDMI & app auto-refresh** — discovers connected HDMI devices via `TvInputManager` (with green live indicators & custom names like `AppleTV`) and refreshes apps + HDMI ports automatically on `Resume`
+- **HDMI & app auto-refresh** when Home regains focus. Uses `TvInputManager` for connection status and device labels.
 - **Built-in `MENU` action sheet** — **Pin / Reorder** favorite apps to the top, **1-click Uninstall** (native Android TV dialog), Hide/Unhide apps persistently, App Info, or manual Reload
 
 ![FerrisTV OS Home running on TCL Google TV](docs/screenshot-home.png)
 
 <details>
-<summary>Ferris boot splash &amp; MENU action sheet</summary>
-
-![FerrisTV OS boot splash](docs/screenshot-splash.png)
+<summary>Ferris MENU action sheet</summary>
 
 ![FerrisTV OS MENU options modal](docs/screenshot-menu.png)
 
@@ -25,20 +23,20 @@ An ultra-minimal, **100% pure-Rust** shell / home launcher and companion GitHub 
 
 ## Companion App: Ferris Store (GitHub Releases Sideloader)
 
-To keep **FerrisTV OS** provably offline (zero Internet permission), GitHub Releases sideloading & updates live in an optional pure-Rust companion app: **`ferris-store`** (`dev.ferristv.store`, **701 KB** ARMv7 / **933 KB** ARM64 / **1.6 MB** universal, also `android:hasCode="false"`).
+To keep **FerrisTV OS** provably offline (zero Internet permission), GitHub Releases sideloading & updates live in an optional pure-Rust companion app: **`ferris-store`** (`dev.ferristv.store`, also `android:hasCode="false"`).
 
 ![Ferris Store v0.8.0 running on TCL Google TV](docs/screenshot-store.png)
 
 - **Curated open-source TV catalog:** SmartTube, FerrisTV OS (self-update), Jellyfin TV, Moonlight, Nova Video Player, Aerial Views, Obtainium, and Ferris Store (self-update)
 - **Real app artwork:** Fetched asynchronously in parallel, cached on disk, and decoded natively via Android's `BitmapFactory` (zero extra image crates)
-- **Unmistakable installed state:** Emerald card tint, corner checkmark badge, and solid high-contrast `INSTALLED` / `UPDATE` / `GET` pills with true semver comparison
+- **Unmistakable installed state:** Emerald card tint, corner checkmark badge, and solid high-contrast `INSTALLED` / `UPDATE` / `GET` pills with prerelease-aware version comparison
 - **Full app management (`OK` on installed / `MENU` on any card):** Open app, Update / Reinstall, **1-click Uninstall** (native Android TV confirmation dialog), App Info / Force Stop, and Remove custom repos
 - **Custom GitHub repos from your remote:** Built-in on-TV D-pad keyboard (`+ Add Repo`) to install from any `owner/repo`, with automatic APK `packageName` inspection so custom repos also get Installed detection, Open, and Uninstall
 - **Fast & resilient:**
-  - **15-minute disk cache + parallel fetching** (0 ms cached startup, <1 s refresh)
-  - **Rate-limit-free GitHub fallback:** Automatically falls back to `github.com/<owner>/<repo>/releases/latest` + `expanded_assets` whenever `api.github.com` returns HTTP `403`
-  - **Download resilience:** Holds `KEEP_SCREEN_ON` during downloads, `BACK` cancels active downloads cleanly, and downloads finishing in the background defer `PackageInstaller` confirmation until you return to Ferris Store
-- **Auto-ABI selection & zero-Java installs:** Reads `Build.SUPPORTED_ABIS`, downloads the right `armeabi-v7a` / `arm64-v8a` / `universal` APK via Android's `HttpsURLConnection`, and streams directly into `PackageInstaller.Session`
+  - **15-minute per-release cache** keyed by the TV’s supported ABIs, with bounded concurrent fetching
+  - **GitHub web fallback** for release metadata when the API request fails
+  - **Download and install feedback:** Back cancels downloads. Android confirmation opens when the Store is in focus, and the Store reports whether the install succeeded, was declined, or failed.
+- **APK verification:** Checks compatible ABIs, package identity, the installed signer for upgrades, and the GitHub SHA-256 digest when supplied before staging with Android’s `PackageInstaller`.
 
 ```sh
 adb install -r ferris-store-universal.apk
@@ -50,18 +48,7 @@ adb shell appops set --user 0 dev.ferristv.store REQUEST_INSTALL_PACKAGES allow
 
 ## Why?
 
-Stock Google TV on a 2 GB Smart TV routinely burns **~550+ MB** of RAM just on the ad-filled Home screen (`launcherx`) and Ambient Mode (`dreamx`), plus OEM telemetry and recommendation services.
-
-FerrisTV OS replaces the TV home shell with a sub-1 MB native Rust binary:
-
-| Metric (measured on TCL G07, 2 GB RAM, 32-bit ARMv7) | Stock Google TV Home + Ambient | FerrisTV OS v0.8 |
-|---|---|---|
-| APK size (`armeabi-v7a`) | ~100+ MB system stack | **653 KB** |
-| Render engine | Android Views / Web / Ads | Pure Rust + OpenGL ES 2.0 SDF shaders |
-| Frame time on D-pad navigation | Laggy / GC stutters | **~2.7 – 3.1 ms** (60 FPS cubic glide) |
-| Idle CPU | Background sync & ad refresh | **0.0%** (event-driven redraws) |
-| Available TV RAM after debloat | ~700 MB free | **~900+ MB free** (on 2 GB TV) |
-| Network permissions (Home) | Full Internet + Ad ID | **None** |
+FerrisTV OS is an offline Home launcher for TVs with limited memory. It keeps the clock and tiles visible without a continuously running render loop. During a D-pad test on a TCL G07 running Android TV 11, SurfaceFlinger presented the navigation frames at the active 50 Hz compositor cadence.
 
 ---
 
@@ -84,9 +71,9 @@ adb shell cmd package set-home-activity --user 0 dev.ferristv.os/android.app.Nat
 ### Remote Controls
 
 **FerrisTV OS:**
-- **D-Pad:** Navigate quick controls and app grid (60 FPS GPU focus glide)
+- **D-Pad:** Navigate quick controls and app grid (GPU focus glide)
 - **OK / Enter:** Launch app, direct HDMI input, or system screen
-- **MENU / INFO:** Open action sheet (Open, Pin to Top / Move Earlier / Move Later / Unpin, Uninstall, App Info, Hide/Unhide, Reload)
+- **MENU / INFO:** Open action sheet (Open, Pin / Move Earlier / Move Later / Unpin, Uninstall, App Info, Hide/Unhide, Reload)
 - **BACK:** Close modal or return focus to top-left
 
 **Ferris Store:**
@@ -99,9 +86,9 @@ adb shell cmd package set-home-activity --user 0 dev.ferristv.os/android.app.Nat
 
 ## Architecture
 
-- [`src/lib.rs`](src/lib.rs): `NativeActivity` event loop (`android-activity`), 60 FPS cubic ease-out focus glide, Ferris boot splash, persistent pinned/hidden app lists, live app + HDMI auto-refresh on `Resume`, and 0% idle CPU event-driven redraws.
+- [`src/lib.rs`](src/lib.rs): `NativeActivity` event loop (`android-activity`), cubic ease-out focus animations, persistent pins and hidden apps, app and HDMI refresh on focus, and asynchronous app artwork.
 - [`src/gles.rs`](src/gles.rs): Direct FFI bindings to Android's system `libEGL`, `libGLESv2`, and `liblog`.
-- [`src/gpu_ui.rs`](src/gpu_ui.rs): Three tiny GLSL ES 1.00 shaders (matte gradient background, SDF rounded rectangles, and SDF-clipped GPU textures for banners, cached system Roboto `fontdue` text, and Ferris). Immediately drops CPU banner buffers after GPU upload.
+- [`src/gpu_ui.rs`](src/gpu_ui.rs): Three tiny GLSL ES 1.00 shaders (matte gradient background, SDF rounded rectangles, and SDF-clipped GPU textures for banners, bounded system Roboto `fontdue` text textures, and Ferris). Immediately drops CPU banner buffers after GPU upload.
 - [`src/android_bridge.rs`](src/android_bridge.rs): Defensive JNI calls to Android's `PackageManager`, `TvInputManager` (multi-HDMI discovery & custom labels), `ACTION_DELETE` native uninstall, and `APPLICATION_DETAILS_SETTINGS`.
 - [`ferris-store/`](ferris-store/): Self-contained pure-Rust companion crate (`catalog.rs`, `android_net.rs`, `store_ui.rs`, `lib.rs`) using Android's `HttpsURLConnection`, `BitmapFactory`, and `PackageInstaller.Session` with zero Java bytecode.
 
@@ -114,7 +101,7 @@ Prerequisites:
   ```sh
   rustup target add armv7-linux-androideabi aarch64-linux-android
   ```
-- Android NDK (r27+ recommended) and Android SDK (`platforms;android-30` and `build-tools;34.0.0`)
+- Android NDK (r27+ recommended) and Android SDK (`platforms;android-30` and `build-tools;35.0.0`)
 - Java 17+ (`keytool` and `apksigner`)
 
 Build:
@@ -127,7 +114,9 @@ export ANDROID_SDK_ROOT=/path/to/android-sdk
 ./scripts/build-apk.sh --app store --abi universal
 ```
 
-For CI releases with consistent Android update signatures across versions, configure repository secrets `SIGNING_KEYSTORE_BASE64`, `SIGNING_KEYSTORE_PASS`, and `SIGNING_KEY_ALIAS` (used automatically by [`.github/workflows/release.yml`](.github/workflows/release.yml)).
+Release tags require the persistent signing keystore. Configure `SIGNING_KEYSTORE_BASE64`, `SIGNING_KEYSTORE_PASS`, and `SIGNING_KEY_ALIAS`, then increase both Android manifest version codes before tagging a new release. CI compares the signing certificates and version codes with the previous published APKs. ARM64 builds use 16 KB ELF and APK alignment. [Release workflow](.github/workflows/release.yml)
+
+Run the Store’s release selection and cache tests on your workstation with `cargo test --locked --manifest-path ferris-store/Cargo.toml`.
 
 ---
 

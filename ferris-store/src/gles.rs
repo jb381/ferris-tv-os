@@ -40,6 +40,8 @@ pub const GL_TRIANGLE_STRIP: GLenum = 0x0005;
 pub const GL_FLOAT: GLenum = 0x1406;
 pub const GL_UNSIGNED_BYTE: GLenum = 0x1401;
 pub const GL_FRAGMENT_SHADER: GLenum = 0x8B30;
+pub const GL_COMPILE_STATUS: GLenum = 0x8B81;
+pub const GL_LINK_STATUS: GLenum = 0x8B82;
 pub const GL_VERTEX_SHADER: GLenum = 0x8B31;
 pub const GL_TEXTURE_2D: GLenum = 0x0DE1;
 pub const GL_TEXTURE0: GLenum = 0x84C0;
@@ -49,6 +51,7 @@ pub const GL_TEXTURE_WRAP_S: GLenum = 0x2802;
 pub const GL_TEXTURE_WRAP_T: GLenum = 0x2803;
 pub const GL_LINEAR: GLint = 0x2601;
 pub const GL_CLAMP_TO_EDGE: GLint = 0x812F;
+pub const GL_LUMINANCE_ALPHA: GLenum = 0x190A;
 pub const GL_RGBA: GLenum = 0x1908;
 pub const GL_UNPACK_ALIGNMENT: GLenum = 0x0CF5;
 
@@ -81,6 +84,7 @@ extern "C" {
         read: EGLSurface,
         ctx: EGLContext,
     ) -> EGLBoolean;
+    pub fn eglGetError() -> EGLint;
     pub fn eglSwapBuffers(dpy: EGLDisplay, surface: EGLSurface) -> EGLBoolean;
     pub fn eglSwapInterval(dpy: EGLDisplay, interval: EGLint) -> EGLBoolean;
     pub fn eglDestroySurface(dpy: EGLDisplay, surface: EGLSurface) -> EGLBoolean;
@@ -94,6 +98,7 @@ extern "C" {
     pub fn glClearColor(r: GLfloat, g: GLfloat, b: GLfloat, a: GLfloat);
     pub fn glClear(mask: GLenum);
     pub fn glEnable(cap: GLenum);
+    pub fn glDisable(cap: GLenum);
     pub fn glBlendFunc(sfactor: GLenum, dfactor: GLenum);
     pub fn glCreateShader(shader_type: GLenum) -> GLuint;
     pub fn glShaderSource(
@@ -103,13 +108,14 @@ extern "C" {
         length: *const GLint,
     );
     pub fn glCompileShader(shader: GLuint);
+    pub fn glGetShaderiv(shader: GLuint, pname: GLenum, params: *mut GLint);
     pub fn glDeleteShader(shader: GLuint);
     pub fn glCreateProgram() -> GLuint;
     pub fn glAttachShader(program: GLuint, shader: GLuint);
     pub fn glBindAttribLocation(program: GLuint, index: GLuint, name: *const c_char);
     pub fn glLinkProgram(program: GLuint);
+    pub fn glGetProgramiv(program: GLuint, pname: GLenum, params: *mut GLint);
     pub fn glUseProgram(program: GLuint);
-    pub fn glDeleteProgram(program: GLuint);
     pub fn glGetUniformLocation(program: GLuint, name: *const c_char) -> GLint;
     pub fn glUniform1i(loc: GLint, v0: GLint);
     pub fn glUniform1f(loc: GLint, v0: GLfloat);

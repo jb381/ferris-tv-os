@@ -20,10 +20,7 @@ pub struct CatalogEntry {
     pub use_ferris_icon: bool,
     pub installed_package: Option<String>,
     pub installed_version: Option<String>,
-    pub latest_tag: Option<String>,
-    pub apk_name: Option<String>,
-    pub apk_url: Option<String>,
-    pub apk_size: u64,
+    pub release: Option<ReleaseAsset>,
     pub custom: bool,
 }
 
@@ -40,33 +37,34 @@ impl CatalogEntry {
             use_ferris_icon: self.use_ferris_icon,
             installed_package: self.installed_package.clone(),
             installed_version: self.installed_version.clone(),
-            latest_tag: self.latest_tag.clone(),
-            apk_name: self.apk_name.clone(),
-            apk_url: self.apk_url.clone(),
-            apk_size: self.apk_size,
+            release: self.release.clone(),
             custom: self.custom,
         }
     }
 
+    pub fn latest_tag(&self) -> Option<&str> {
+        self.release.as_ref().map(|release| release.tag.as_str())
+    }
+
+    pub fn apk_size(&self) -> u64 {
+        self.release.as_ref().map_or(0, |release| release.size)
+    }
+
     pub fn is_up_to_date(&self) -> bool {
-        match (&self.installed_version, &self.latest_tag) {
-            (Some(inst), Some(lat)) => {
-                let vi = parse_version_nums(inst);
-                let vl = parse_version_nums(lat);
-                if !vi.is_empty() && !vl.is_empty() {
-                    let len = vi.len().max(vl.len());
-                    for i in 0..len {
-                        let a = vi.get(i).copied().unwrap_or(0);
-                        let b = vl.get(i).copied().unwrap_or(0);
-                        if a != b {
-                            return a > b;
-                        }
-                    }
-                    return true;
+        match (self.installed_version.as_deref(), self.latest_tag()) {
+            (Some(installed), Some(latest)) => {
+                let latest = if self.id == "smarttube" {
+                    latest
+                        .strip_suffix('s')
+                        .or_else(|| latest.strip_suffix('b'))
+                        .unwrap_or(latest)
+                } else {
+                    latest
+                };
+                match (parse_version(installed), parse_version(latest)) {
+                    (Some(a), Some(b)) => a.cmp_precedence(&b).is_ge(),
+                    _ => installed.eq_ignore_ascii_case(latest),
                 }
-                let ni = inst.trim_start_matches('v').to_lowercase();
-                let nl = lat.trim_start_matches('v').to_lowercase();
-                !ni.is_empty() && !nl.is_empty() && (nl.contains(&ni) || ni.contains(&nl))
             }
             (Some(_), None) => true,
             _ => false,
@@ -74,31 +72,22 @@ impl CatalogEntry {
     }
 }
 
-fn parse_version_nums(s: &str) -> Vec<u32> {
-    let mut nums = Vec::new();
-    let mut cur: Option<u32> = None;
-    for b in s.bytes() {
-        if b.is_ascii_digit() {
-            let d = (b - b'0') as u32;
-            cur = Some(cur.unwrap_or(0).saturating_mul(10).saturating_add(d));
-        } else {
-            if let Some(n) = cur.take() {
-                nums.push(n);
-                if nums.len() >= 4 {
-                    break;
-                }
-            }
-            if !nums.is_empty() && b != b'.' && b != b'-' {
-                break;
-            }
-        }
+fn parse_version(input: &str) -> Option<semver::Version> {
+    // Projects commonly tag releases as vX.Y, X.Y.Z, or with a product prefix.
+    let start = input.find(|c: char| c.is_ascii_digit())?;
+    let version = input[start..].trim();
+    if let Ok(parsed) = semver::Version::parse(version) {
+        return Some(parsed);
     }
-    if let Some(n) = cur {
-        if nums.len() < 4 {
-            nums.push(n);
-        }
+
+    let suffix = version.find(['-', '+']).unwrap_or(version.len());
+    let (core, suffix) = version.split_at(suffix);
+    let fields = core.split('.').count();
+    if fields <= 3 {
+        let normalized = format!("{core}{}{suffix}", ".0".repeat(3 - fields));
+        return semver::Version::parse(&normalized).ok();
     }
-    nums
+    None
 }
 
 pub fn default_catalog() -> Vec<CatalogEntry> {
@@ -122,10 +111,7 @@ pub fn default_catalog() -> Vec<CatalogEntry> {
             use_ferris_icon: false,
             installed_package: None,
             installed_version: None,
-            latest_tag: None,
-            apk_name: None,
-            apk_url: None,
-            apk_size: 0,
+            release: None,
             custom: false,
         },
         CatalogEntry {
@@ -139,10 +125,7 @@ pub fn default_catalog() -> Vec<CatalogEntry> {
             use_ferris_icon: true,
             installed_package: None,
             installed_version: None,
-            latest_tag: None,
-            apk_name: None,
-            apk_url: None,
-            apk_size: 0,
+            release: None,
             custom: false,
         },
         CatalogEntry {
@@ -156,10 +139,7 @@ pub fn default_catalog() -> Vec<CatalogEntry> {
             use_ferris_icon: false,
             installed_package: None,
             installed_version: None,
-            latest_tag: None,
-            apk_name: None,
-            apk_url: None,
-            apk_size: 0,
+            release: None,
             custom: false,
         },
         CatalogEntry {
@@ -176,10 +156,7 @@ pub fn default_catalog() -> Vec<CatalogEntry> {
             use_ferris_icon: false,
             installed_package: None,
             installed_version: None,
-            latest_tag: None,
-            apk_name: None,
-            apk_url: None,
-            apk_size: 0,
+            release: None,
             custom: false,
         },
         CatalogEntry {
@@ -193,10 +170,7 @@ pub fn default_catalog() -> Vec<CatalogEntry> {
             use_ferris_icon: false,
             installed_package: None,
             installed_version: None,
-            latest_tag: None,
-            apk_name: None,
-            apk_url: None,
-            apk_size: 0,
+            release: None,
             custom: false,
         },
         CatalogEntry {
@@ -213,10 +187,7 @@ pub fn default_catalog() -> Vec<CatalogEntry> {
             use_ferris_icon: false,
             installed_package: None,
             installed_version: None,
-            latest_tag: None,
-            apk_name: None,
-            apk_url: None,
-            apk_size: 0,
+            release: None,
             custom: false,
         },
         CatalogEntry {
@@ -236,10 +207,7 @@ pub fn default_catalog() -> Vec<CatalogEntry> {
             use_ferris_icon: false,
             installed_package: None,
             installed_version: None,
-            latest_tag: None,
-            apk_name: None,
-            apk_url: None,
-            apk_size: 0,
+            release: None,
             custom: false,
         },
         CatalogEntry {
@@ -253,13 +221,25 @@ pub fn default_catalog() -> Vec<CatalogEntry> {
             use_ferris_icon: true,
             installed_package: None,
             installed_version: None,
-            latest_tag: None,
-            apk_name: None,
-            apk_url: None,
-            apk_size: 0,
+            release: None,
             custom: false,
         },
     ]
+}
+
+pub fn valid_repo(repo: &str) -> bool {
+    let Some((owner, name)) = repo.split_once('/') else {
+        return false;
+    };
+    !owner.is_empty()
+        && !name.is_empty()
+        && !matches!(name, "." | "..")
+        && owner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
 pub fn make_custom_entry(repo: String, known_pkg: Option<String>) -> CatalogEntry {
@@ -283,10 +263,7 @@ pub fn make_custom_entry(repo: String, known_pkg: Option<String>) -> CatalogEntr
         use_ferris_icon: false,
         installed_package: None,
         installed_version: None,
-        latest_tag: None,
-        apk_name: None,
-        apk_url: None,
-        apk_size: 0,
+        release: None,
         custom: true,
     }
 }
@@ -307,7 +284,11 @@ pub fn load_custom_repos(path: &Path) -> Vec<CatalogEntry> {
             .next()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        if repo.contains('/') {
+        if valid_repo(repo)
+            && !out
+                .iter()
+                .any(|e: &CatalogEntry| e.repo.eq_ignore_ascii_case(repo))
+        {
             out.push(make_custom_entry(repo.to_string(), pkg));
         }
     }
@@ -326,7 +307,7 @@ pub fn save_custom_repos(path: &Path, entries: &[CatalogEntry]) {
             }
         })
         .collect();
-    let _ = std::fs::write(path, lines.join("\n"));
+    let _ = atomic_write(path, &lines.join("\n"));
 }
 
 #[derive(Clone, Debug)]
@@ -335,31 +316,58 @@ pub struct ReleaseAsset {
     pub name: String,
     pub url: String,
     pub size: u64,
+    pub digest: Option<String>,
+    pub fetched_at: u64,
 }
 
-pub fn score_apk_name(name: &str, device_abi: &str, asset_hint: Option<&str>) -> Option<i32> {
-    let lower = name.to_lowercase();
+impl ReleaseAsset {
+    pub fn is_fresh(&self, ttl: u64) -> bool {
+        let now = now_epoch_secs();
+        self.fetched_at > 0 && self.fetched_at <= now && now - self.fetched_at < ttl
+    }
+}
+
+pub fn score_apk_name(name: &str, device_abis: &[String], asset_hint: Option<&str>) -> Option<i32> {
+    let lower = name.to_ascii_lowercase();
     if !lower.ends_with(".apk") {
         return None;
     }
 
-    let abi_lower = device_abi.to_lowercase();
-    let is_arm64 = abi_lower.contains("arm64") || abi_lower.contains("aarch64");
-    let is_armv7 = abi_lower.contains("armeabi-v7a") || abi_lower.contains("armv7");
-    let hint_lower = asset_hint.map(|h| h.to_lowercase());
+    let known_abi = [
+        ("arm64-v8a", &["arm64", "aarch64"][..]),
+        ("armeabi-v7a", &["armeabi-v7a", "armv7"][..]),
+        ("x86_64", &["x86_64", "x86-64", "amd64"][..]),
+        ("x86", &["x86", "i686"][..]),
+    ]
+    .into_iter()
+    .find(|(_, names)| names.iter().any(|name| lower.contains(name)))
+    .map(|(abi, _)| abi);
 
-    let mut score: i32 = 0;
+    let mut score = match known_abi {
+        Some(abi) => {
+            let rank = device_abis.iter().position(|supported| supported == abi)?;
+            if rank == 0 {
+                50
+            } else {
+                10
+            }
+        }
+        None if lower.contains("universal") => 30,
+        None => 20,
+    };
 
-    if let Some(ref hint) = hint_lower {
-        if lower.contains(hint) {
+    if let Some(hint) = asset_hint {
+        let matched = lower.contains(&hint.to_ascii_lowercase());
+        // The Ferris projects share a release and publish two distinct APKs.
+        if hint.starts_with("ferris-") && !matched {
+            return None;
+        }
+        if matched {
             score += 60;
         }
     }
     if lower.contains("debug") {
         score -= 80;
-    }
-    if lower.contains("x86") {
-        score -= 100;
     }
     if lower.contains("root") && !lower.contains("nonroot") {
         score -= 70;
@@ -367,45 +375,22 @@ pub fn score_apk_name(name: &str, device_abi: &str, asset_hint: Option<&str>) ->
     if lower.contains("fdroid") {
         score -= 5;
     }
-
-    if is_arm64 {
-        if lower.contains("arm64-v8a") || lower.contains("arm64") {
-            score += 50;
-        } else if lower.contains("armeabi-v7a") || lower.contains("armv7") {
-            score += 10;
-        } else if lower.contains("universal") {
-            score += 30;
-        } else {
-            score += 20;
-        }
-    } else if is_armv7 {
-        if lower.contains("armeabi-v7a") || lower.contains("armv7") {
-            score += 50;
-        } else if lower.contains("arm64") {
-            score -= 100;
-        } else if lower.contains("universal") {
-            score += 30;
-        } else {
-            score += 20;
-        }
-    } else if lower.contains("universal") {
-        score += 30;
-    }
-
     if lower.contains("release") || lower.contains("stable") {
         score += 10;
     }
 
-    if score > -50 {
-        Some(score)
-    } else {
-        None
-    }
+    (score > -50).then_some(score)
+}
+
+fn release_url(url: &str) -> Option<String> {
+    let path = url.strip_prefix("https://github.com").unwrap_or(url);
+    let slug = path.strip_prefix('/')?.split_once("/releases/download/")?.0;
+    valid_repo(slug).then(|| format!("https://github.com{path}"))
 }
 
 pub fn pick_best_apk(
     json_str: &str,
-    device_abi: &str,
+    device_abis: &[String],
     asset_hint: Option<&str>,
 ) -> Option<ReleaseAsset> {
     let root: Value = serde_json::from_str(json_str).ok()?;
@@ -418,10 +403,14 @@ pub fn pick_best_apk(
         let Some(name) = a.get("name").and_then(|v| v.as_str()) else {
             continue;
         };
-        let Some(score) = score_apk_name(name, device_abi, asset_hint) else {
+        let Some(score) = score_apk_name(name, device_abis, asset_hint) else {
             continue;
         };
-        let Some(url) = a.get("browser_download_url").and_then(|v| v.as_str()) else {
+        let Some(url) = a
+            .get("browser_download_url")
+            .and_then(Value::as_str)
+            .and_then(release_url)
+        else {
             continue;
         };
         let size = a.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -429,8 +418,10 @@ pub fn pick_best_apk(
         let cand = ReleaseAsset {
             tag: tag.clone(),
             name: name.to_string(),
-            url: url.to_string(),
+            url,
             size,
+            digest: a.get("digest").and_then(Value::as_str).map(str::to_owned),
+            fetched_at: now_epoch_secs(),
         };
         if best.as_ref().map(|(s, _)| score > *s).unwrap_or(true) {
             best = Some((score, cand));
@@ -444,7 +435,7 @@ pub fn pick_best_apk(
 pub fn pick_best_apk_from_html(
     tag: &str,
     html: &str,
-    device_abi: &str,
+    device_abis: &[String],
     asset_hint: Option<&str>,
 ) -> Option<ReleaseAsset> {
     let mut best: Option<(i32, ReleaseAsset)> = None;
@@ -463,19 +454,19 @@ pub fn pick_best_apk_from_html(
         let Some(name) = href.rsplit('/').next() else {
             continue;
         };
-        let Some(score) = score_apk_name(name, device_abi, asset_hint) else {
+        let Some(score) = score_apk_name(name, device_abis, asset_hint) else {
             continue;
         };
-        let url = if href.starts_with("http") {
-            href.to_string()
-        } else {
-            format!("https://github.com{}", href)
+        let Some(url) = release_url(href) else {
+            continue;
         };
         let cand = ReleaseAsset {
             tag: tag.to_string(),
             name: name.to_string(),
             url,
             size: 0,
+            digest: None,
+            fetched_at: now_epoch_secs(),
         };
         if best.as_ref().map(|(s, _)| score > *s).unwrap_or(true) {
             best = Some((score, cand));
@@ -491,73 +482,66 @@ fn now_epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Loads cached release metadata from `cacheDir/releases_cache.json`.
-/// Returns `(entries_map, is_fresh)` so the UI can show cached versions at 0 ms
-/// even when stale, and skip network calls completely when fresh.
-pub fn load_release_cache(
-    path: &Path,
-    max_age_secs: u64,
-) -> (HashMap<String, ReleaseAsset>, bool) {
-    let mut map = HashMap::new();
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return (map, false);
+/// Old cache files have no per-entry ABI or timestamp. Refresh them before use.
+pub fn load_release_cache(path: &Path, abis: &[String]) -> HashMap<String, ReleaseAsset> {
+    let Some(root) = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+    else {
+        return HashMap::new();
     };
-    let Ok(root) = serde_json::from_str::<Value>(&text) else {
-        return (map, false);
-    };
-    let updated_at = root.get("updated_at").and_then(|v| v.as_u64()).unwrap_or(0);
-    let age = now_epoch_secs().saturating_sub(updated_at);
-    let fresh = updated_at > 0 && age < max_age_secs;
-
-    if let Some(obj) = root.get("entries").and_then(|v| v.as_object()) {
-        for (id, item) in obj {
-            let Some(tag) = item.get("tag").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let Some(url) = item.get("url").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let size = item.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
-            map.insert(
+    if root.get("abis") != Some(&json!(abis)) {
+        return HashMap::new();
+    }
+    root.get("entries")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(id, item)| {
+            Some((
                 id.clone(),
                 ReleaseAsset {
-                    tag: tag.to_string(),
-                    name: name.to_string(),
-                    url: url.to_string(),
-                    size,
+                    tag: item.get("tag")?.as_str()?.to_owned(),
+                    name: item.get("name")?.as_str()?.to_owned(),
+                    url: release_url(item.get("url")?.as_str()?)?,
+                    size: item.get("size")?.as_u64()?,
+                    digest: item
+                        .get("digest")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    fetched_at: item.get("fetched_at")?.as_u64()?,
                 },
-            );
-        }
-    }
-    (map, fresh)
+            ))
+        })
+        .collect()
 }
 
-pub fn save_release_cache(path: &Path, catalog: &[CatalogEntry]) {
-    let mut entries = serde_json::Map::new();
-    for e in catalog {
-        if let (Some(tag), Some(name), Some(url)) = (&e.latest_tag, &e.apk_name, &e.apk_url) {
-            entries.insert(
-                e.id.clone(),
+pub fn save_release_cache(path: &Path, catalog: &[CatalogEntry], abis: &[String]) {
+    let entries: serde_json::Map<String, Value> = catalog
+        .iter()
+        .filter_map(|entry| {
+            let asset = entry.release.as_ref()?;
+            Some((
+                entry.id.clone(),
                 json!({
-                    "tag": tag,
-                    "name": name,
-                    "url": url,
-                    "size": e.apk_size,
+                    "tag": asset.tag,
+                    "name": asset.name,
+                    "url": asset.url,
+                    "size": asset.size,
+                    "digest": asset.digest,
+                    "fetched_at": asset.fetched_at,
                 }),
-            );
-        }
-    }
-    if entries.is_empty() {
-        return;
-    }
-    let payload = json!({
-        "updated_at": now_epoch_secs(),
-        "entries": entries,
-    });
+            ))
+        })
+        .collect();
+    let payload = json!({ "abis": abis, "entries": entries });
     if let Ok(text) = serde_json::to_string(&payload) {
-        let _ = std::fs::write(path, text);
+        let _ = atomic_write(path, &text);
     }
+}
+
+fn atomic_write(path: &Path, text: &str) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(tmp, path)
 }

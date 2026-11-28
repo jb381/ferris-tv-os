@@ -1,4 +1,4 @@
-use crate::android_bridge::{HdmiInput, TvApp};
+use crate::android_bridge::{HdmiInput, RgbaImage, TvApp};
 use crate::gles::*;
 use fontdue::{Font, FontSettings};
 use std::collections::{HashMap, HashSet};
@@ -245,6 +245,7 @@ void main() {
 "#;
 
 struct TextTex {
+    used: u64,
     tex: GLuint,
     w: f32,
     h: f32,
@@ -292,7 +293,8 @@ pub struct GpuRenderer {
     font_reg: Font,
     font_bold: Font,
     ferris_tex: Option<(GLuint, f32, f32)>,
-    app_textures: Vec<Option<GLuint>>,
+    app_textures: HashMap<String, (TvApp, Option<(GLuint, bool)>)>,
+    text_use: u64,
     text_cache: HashMap<(bool, u16, String), TextTex>,
 }
 
@@ -339,6 +341,10 @@ fn uloc(prog: GLuint, name: &str) -> GLint {
 }
 
 fn upload_rgba_texture(w: u32, h: u32, data: &[u8]) -> GLuint {
+    upload_texture(w, h, GL_RGBA, data)
+}
+
+fn upload_texture(w: u32, h: u32, format: GLenum, data: &[u8]) -> GLuint {
     unsafe {
         let mut tex: GLuint = 0;
         glGenTextures(1, &mut tex);
@@ -351,11 +357,11 @@ fn upload_rgba_texture(w: u32, h: u32, data: &[u8]) -> GLuint {
         glTexImage2D(
             GL_TEXTURE_2D,
             0,
-            GL_RGBA as GLint,
+            format as GLint,
             w as GLsizei,
             h as GLsizei,
             0,
-            GL_RGBA,
+            format,
             GL_UNSIGNED_BYTE,
             data.as_ptr() as *const c_void,
         );
@@ -386,6 +392,19 @@ fn decode_embedded_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
 
 impl GpuRenderer {
     pub fn new(win_ptr: EGLNativeWindowType, win_w: i32, win_h: i32) -> Option<Self> {
+        let font_reg = load_system_font(&[
+            "/system/fonts/Roboto-Regular.ttf",
+            "/system/fonts/NotoSans-Regular.ttf",
+            "/system/fonts/DroidSans.ttf",
+        ])?;
+        let font_bold = load_system_font(&[
+            "/system/fonts/Roboto-Bold.ttf",
+            "/system/fonts/Roboto-Medium.ttf",
+            "/system/fonts/NotoSans-Bold.ttf",
+            "/system/fonts/DroidSans-Bold.ttf",
+            "/system/fonts/Roboto-Regular.ttf",
+        ])?;
+
         unsafe {
             let display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
             if display == EGL_NO_DISPLAY {
@@ -417,24 +436,28 @@ impl GpuRenderer {
             if eglChooseConfig(display, attribs.as_ptr(), &mut config, 1, &mut num_cfg) == 0
                 || num_cfg == 0
             {
+                eglTerminate(display);
                 return None;
             }
 
             let ctx_attribs = [EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE];
             let context = eglCreateContext(display, config, EGL_NO_CONTEXT, ctx_attribs.as_ptr());
             if context == EGL_NO_CONTEXT {
+                eglTerminate(display);
                 return None;
             }
 
             let surface = eglCreateWindowSurface(display, config, win_ptr, std::ptr::null());
             if surface == EGL_NO_SURFACE {
                 eglDestroyContext(display, context);
+                eglTerminate(display);
                 return None;
             }
 
             if eglMakeCurrent(display, surface, surface, context) == 0 {
                 eglDestroySurface(display, surface);
                 eglDestroyContext(display, context);
+                eglTerminate(display);
                 return None;
             }
             eglSwapInterval(display, 1);
@@ -442,33 +465,20 @@ impl GpuRenderer {
             glEnable(GL_BLEND);
             glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
             glEnableVertexAttribArray(0);
-            glVertexAttribPointer(
-                0,
-                2,
-                GL_FLOAT,
-                0,
-                0,
-                QUAD_VERTS.as_ptr() as *const c_void,
-            );
+            glVertexAttribPointer(0, 2, GL_FLOAT, 0, 0, QUAD_VERTS.as_ptr() as *const c_void);
 
             let bg_p = link_program(VERT_SRC, BG_FRAG_SRC);
             let rect_p = link_program(VERT_SRC, RECT_FRAG_SRC);
             let tex_p = link_program(VERT_SRC, TEX_FRAG_SRC);
 
             // Load Android system Roboto fonts directly (saves ~800 KB APK size!)
-            let font_reg = load_system_font(&[
-                "/system/fonts/Roboto-Regular.ttf",
-                "/system/fonts/NotoSans-Regular.ttf",
-                "/system/fonts/DroidSans.ttf",
-            ])?;
-            let font_bold = load_system_font(&[
-                "/system/fonts/Roboto-Bold.ttf",
-                "/system/fonts/Roboto-Medium.ttf",
-                "/system/fonts/NotoSans-Bold.ttf",
-                "/system/fonts/DroidSans-Bold.ttf",
-                "/system/fonts/Roboto-Regular.ttf",
-            ])?;
-
+            if [bg_p, rect_p, tex_p].contains(&0) {
+                eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+                eglDestroySurface(display, surface);
+                eglDestroyContext(display, context);
+                eglTerminate(display);
+                return None;
+            }
             let ferris_tex = decode_embedded_png(FERRIS_PNG_BYTES)
                 .map(|(w, h, rgba)| (upload_rgba_texture(w, h, &rgba), w as f32, h as f32));
 
@@ -511,7 +521,8 @@ impl GpuRenderer {
                 font_reg,
                 font_bold,
                 ferris_tex,
-                app_textures: Vec::new(),
+                app_textures: HashMap::new(),
+                text_use: 0,
                 text_cache: HashMap::with_capacity(96),
             })
         }
@@ -541,6 +552,11 @@ impl GpuRenderer {
         }
     }
 
+    pub fn resize(&mut self, width: i32, height: i32) {
+        self.surface_w = width.max(1);
+        self.surface_h = height.max(1);
+    }
+
     pub fn detach_window(&mut self) {
         unsafe {
             eglMakeCurrent(self.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
@@ -551,105 +567,40 @@ impl GpuRenderer {
         }
     }
 
-    /// Uploads app banners to Mali GPU textures and IMMEDIATELY frees the CPU RGBA buffers.
-    pub fn sync_app_textures(&mut self, apps: &mut [TvApp]) {
-        unsafe {
-            for t in self.app_textures.drain(..).flatten() {
-                glDeleteTextures(1, &t);
+    pub fn retain_app_textures(&mut self, apps: &[TvApp]) {
+        self.app_textures.retain(|_, (cached, texture)| {
+            if apps.contains(cached) {
+                return true;
             }
-        }
-        for app in apps.iter_mut() {
-            let tex = app
-                .banner
-                .take()
-                .map(|img| upload_rgba_texture(img.width, img.height, &img.data));
-            self.app_textures.push(tex);
-        }
+            if let Some((tex, _)) = texture {
+                unsafe {
+                    glDeleteTextures(1, tex);
+                }
+            }
+            false
+        });
     }
 
-    pub fn render_splash(&mut self, progress: f32) {
-        if self.surface == EGL_NO_SURFACE {
-            return;
-        }
-        let alpha = if progress < 0.22 {
-            progress / 0.22
-        } else if progress > 0.78 {
-            ((1.0 - progress) / 0.22).max(0.0)
-        } else {
-            1.0
-        };
-        let scale = 0.94 + 0.06 * (progress.min(0.4) / 0.4);
+    pub fn has_app_artwork(&self, app: &TvApp) -> bool {
+        self.app_textures
+            .get(&app.package)
+            .is_some_and(|(cached, _)| cached == app)
+    }
 
-        unsafe {
-            glViewport(0, 0, self.surface_w, self.surface_h);
-            glClearColor(0.031, 0.035, 0.051, 1.0);
-            glClear(GL_COLOR_BUFFER_BIT);
-            glEnableVertexAttribArray(0);
-            glVertexAttribPointer(
-                0,
-                2,
-                GL_FLOAT,
-                0,
-                0,
-                QUAD_VERTS.as_ptr() as *const c_void,
-            );
-            glUseProgram(self.bg_prog.prog);
-            glUniform4f(self.bg_prog.u_rect, 0.0, 0.0, WIDTH, HEIGHT);
-            glUniform2f(self.bg_prog.u_screen, WIDTH, HEIGHT);
-            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-        }
-
-        let halo = 420.0 * scale;
-        self.draw_rect(
-            (WIDTH - halo) * 0.5,
-            (HEIGHT - halo) * 0.5 - 36.0,
-            halo,
-            halo,
-            halo * 0.5,
-            0.0,
-            [247.0 / 255.0, 76.0 / 255.0, 0.0, 0.11 * alpha],
-            [0.0; 4],
-        );
-
-        if let Some((tex, fw, fh)) = self.ferris_tex {
-            let w = 360.0 * scale;
-            let h = w * (fh / fw);
-            self.draw_tex(
-                tex,
-                (WIDTH - w) * 0.5,
-                (HEIGHT - h) * 0.5 - 40.0,
-                w,
-                h,
-                0.0,
-                [1.0, 1.0, 1.0, alpha],
-            );
-        }
-
-        let (ttex, tw, th) = self.get_or_build_text("FERRIS TV OS", 38.0, true);
-        self.draw_tex(
-            ttex,
-            (WIDTH - tw) * 0.5,
-            HEIGHT * 0.5 + 116.0,
-            tw,
-            th,
-            0.0,
-            [0.96, 0.97, 0.99, alpha],
-        );
-
-        let (stex, sw, sh) =
-            self.get_or_build_text("PURE RUST  ·  GLES2  ·  ZERO TRACKING", 17.0, false);
-        self.draw_tex(
-            stex,
-            (WIDTH - sw) * 0.5,
-            HEIGHT * 0.5 + 168.0,
-            sw,
-            sh,
-            0.0,
-            [0.52, 0.57, 0.66, alpha * 0.9],
-        );
-
-        unsafe {
-            eglSwapBuffers(self.display, self.surface);
+    pub fn upload_app_artwork(&mut self, app: TvApp, image: Option<(RgbaImage, bool)>) {
+        let texture = image.map(|(image, wide)| {
+            (
+                upload_rgba_texture(image.width, image.height, &image.data),
+                wide,
+            )
+        });
+        if let Some((_, Some((previous, _)))) = self
+            .app_textures
+            .insert(app.package.clone(), (app, texture))
+        {
+            unsafe {
+                glDeleteTextures(1, &previous);
+            }
         }
     }
 
@@ -666,9 +617,9 @@ impl GpuRenderer {
         status_badge: &str,
         status_toast: Option<&str>,
         modal: Option<&ModalMenu>,
-    ) {
+    ) -> Result<(), EGLint> {
         if self.surface == EGL_NO_SURFACE {
-            return;
+            return Err(0x300D); // EGL_BAD_SURFACE
         }
         unsafe {
             glViewport(0, 0, self.surface_w, self.surface_h);
@@ -676,19 +627,14 @@ impl GpuRenderer {
             glClear(GL_COLOR_BUFFER_BIT);
 
             glEnableVertexAttribArray(0);
-            glVertexAttribPointer(
-                0,
-                2,
-                GL_FLOAT,
-                0,
-                0,
-                QUAD_VERTS.as_ptr() as *const c_void,
-            );
+            glVertexAttribPointer(0, 2, GL_FLOAT, 0, 0, QUAD_VERTS.as_ptr() as *const c_void);
 
+            glDisable(GL_BLEND);
             glUseProgram(self.bg_prog.prog);
             glUniform4f(self.bg_prog.u_rect, 0.0, 0.0, WIDTH, HEIGHT);
             glUniform2f(self.bg_prog.u_screen, WIDTH, HEIGHT);
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            glEnable(GL_BLEND);
         }
 
         self.draw_top_bar(clock_str, date_str, status_badge);
@@ -726,8 +672,11 @@ impl GpuRenderer {
         }
 
         unsafe {
-            eglSwapBuffers(self.display, self.surface);
+            if eglSwapBuffers(self.display, self.surface) == 0 {
+                return Err(eglGetError());
+            }
         }
+        Ok(())
     }
 
     fn draw_rect(
@@ -777,21 +726,29 @@ impl GpuRenderer {
 
     fn get_or_build_text(&mut self, text: &str, size: f32, bold: bool) -> (GLuint, f32, f32) {
         let key = (bold, (size * 2.0) as u16, text.to_string());
-        if let Some(entry) = self.text_cache.get(&key) {
+        self.text_use += 1;
+        if let Some(entry) = self.text_cache.get_mut(&key) {
+            entry.used = self.text_use;
             return (entry.tex, entry.w, entry.h);
         }
-
-        if self.text_cache.len() > 140 {
-            let old: Vec<GLuint> = self.text_cache.values().map(|v| v.tex).collect();
-            self.text_cache.clear();
-            unsafe {
-                if !old.is_empty() {
-                    glDeleteTextures(old.len() as GLsizei, old.as_ptr());
+        if self.text_cache.len() >= 140 {
+            let oldest = self
+                .text_cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.used)
+                .map(|(key, _)| key.clone());
+            if let Some(entry) = oldest.and_then(|key| self.text_cache.remove(&key)) {
+                unsafe {
+                    glDeleteTextures(1, &entry.tex);
                 }
             }
         }
 
-        let font = if bold { &self.font_bold } else { &self.font_reg };
+        let font = if bold {
+            &self.font_bold
+        } else {
+            &self.font_reg
+        };
         let glyphs: Vec<(fontdue::Metrics, Vec<u8>)> =
             text.chars().map(|ch| font.rasterize(ch, size)).collect();
 
@@ -813,7 +770,7 @@ impl GpuRenderer {
         let w = (total_w.ceil() as i32 + 4).max(2) as usize;
         let h = (max_ascent + max_descent + 4).max(2) as usize;
         let baseline = max_ascent + 2;
-        let mut rgba = vec![0u8; w * h * 4];
+        let mut ink = vec![0u8; w * h * 2];
 
         let mut pen_x: f32 = 2.0;
         for (m, bmp) in &glyphs {
@@ -834,20 +791,17 @@ impl GpuRenderer {
                     if cov == 0 {
                         continue;
                     }
-                    let idx = (dy as usize * w + dx as usize) * 4;
-                    rgba[idx] = 255;
-                    rgba[idx + 1] = 255;
-                    rgba[idx + 2] = 255;
-                    if cov > rgba[idx + 3] {
-                        rgba[idx + 3] = cov;
-                    }
+                    let idx = (dy as usize * w + dx as usize) * 2;
+                    ink[idx] = 255;
+                    ink[idx + 1] = ink[idx + 1].max(cov);
                 }
             }
             pen_x += m.advance_width;
         }
 
-        let tex = upload_rgba_texture(w as u32, h as u32, &rgba);
+        let tex = upload_texture(w as u32, h as u32, GL_LUMINANCE_ALPHA, &ink);
         let entry = TextTex {
+            used: self.text_use,
             tex,
             w: w as f32,
             h: h as f32,
@@ -980,21 +934,15 @@ impl GpuRenderer {
             let [ar, ag, ab] = item.accent;
             let bx = x + 22.0;
             let by = y + 24.0;
-            self.draw_rect(
-                bx,
-                by,
-                56.0,
-                56.0,
-                14.0,
-                0.0,
-                [ar, ag, ab, 0.16],
-                [0.0; 4],
-            );
+            self.draw_rect(bx, by, 56.0, 56.0, 14.0, 0.0, [ar, ag, ab, 0.16], [0.0; 4]);
 
             self.draw_quick_icon(&item.action, bx, by, [ar, ag, ab, 1.0]);
 
             // Green live status dot on connected HDMI inputs
-            if let QuickAction::DirectHdmi { connected: true, .. } = item.action {
+            if let QuickAction::DirectHdmi {
+                connected: true, ..
+            } = item.action
+            {
                 self.draw_rect(
                     x + card_w - 28.0,
                     y + 20.0,
@@ -1073,12 +1021,7 @@ impl GpuRenderer {
         }
     }
 
-    fn draw_apps_grid(
-        &mut self,
-        apps: &[TvApp],
-        pinned_set: &HashSet<String>,
-        focus: FocusZone,
-    ) {
+    fn draw_apps_grid(&mut self, apps: &[TvApp], pinned_set: &HashSet<String>, focus: FocusZone) {
         self.draw_text(
             "APPLICATIONS",
             96.0,
@@ -1148,13 +1091,13 @@ impl GpuRenderer {
             };
             self.draw_rect(x, y, card_w, card_h, 18.0, 0.0, tile_bg, [0.0; 4]);
 
-            if let Some(Some(tex)) = self.app_textures.get(idx) {
+            if let Some((_, Some((tex, wide)))) = self.app_textures.get(&app.package) {
                 let tint = if focused {
                     [1.0, 1.0, 1.0, 1.0]
                 } else {
                     [0.88, 0.89, 0.92, 1.0]
                 };
-                if app.is_wide_banner {
+                if *wide {
                     self.draw_tex(*tex, x, y, card_w, card_h, 18.0, tint);
                 } else {
                     let s = 112.0;
@@ -1174,7 +1117,16 @@ impl GpuRenderer {
             if pinned_set.contains(&app.package) {
                 let px = x + card_w - 26.0;
                 let py = y + 14.0;
-                self.draw_rect(px - 3.0, py - 3.0, 18.0, 18.0, 9.0, 0.0, [0.04, 0.05, 0.07, 0.82], [0.0; 4]);
+                self.draw_rect(
+                    px - 3.0,
+                    py - 3.0,
+                    18.0,
+                    18.0,
+                    9.0,
+                    0.0,
+                    [0.04, 0.05, 0.07, 0.82],
+                    [0.0; 4],
+                );
                 self.draw_rect(
                     px,
                     py,
@@ -1231,7 +1183,16 @@ impl GpuRenderer {
 
     fn draw_modal(&mut self, modal: &ModalMenu) {
         // Harmonized borderless tvOS action sheet (matches Ferris Store!)
-        self.draw_rect(0.0, 0.0, WIDTH, HEIGHT, 0.0, 0.0, [0.02, 0.025, 0.035, 0.80], [0.0; 4]);
+        self.draw_rect(
+            0.0,
+            0.0,
+            WIDTH,
+            HEIGHT,
+            0.0,
+            0.0,
+            [0.02, 0.025, 0.035, 0.80],
+            [0.0; 4],
+        );
 
         let row_h = 60.0;
         let row_gap = 10.0;
@@ -1252,9 +1213,23 @@ impl GpuRenderer {
         );
 
         let title = truncate_label(&modal.title, 28);
-        self.draw_text(&title, mx + 36.0, my + 32.0, 28.0, true, [0.98, 0.99, 1.0, 1.0]);
+        self.draw_text(
+            &title,
+            mx + 36.0,
+            my + 32.0,
+            28.0,
+            true,
+            [0.98, 0.99, 1.0, 1.0],
+        );
         let sub = truncate_label(&modal.subtitle, 44);
-        self.draw_text(&sub, mx + 36.0, my + 70.0, 17.5, false, [0.52, 0.57, 0.66, 1.0]);
+        self.draw_text(
+            &sub,
+            mx + 36.0,
+            my + 70.0,
+            17.5,
+            false,
+            [0.52, 0.57, 0.66, 1.0],
+        );
 
         self.draw_rect(
             mx + 36.0,
@@ -1344,19 +1319,9 @@ impl GpuRenderer {
 
 impl Drop for GpuRenderer {
     fn drop(&mut self) {
+        // Destroying the context releases its textures and programs even if it
+        // was detached or lost. glDelete* would require a current context.
         unsafe {
-            if let Some((t, _, _)) = self.ferris_tex {
-                glDeleteTextures(1, &t);
-            }
-            for t in self.app_textures.drain(..).flatten() {
-                glDeleteTextures(1, &t);
-            }
-            for v in self.text_cache.values() {
-                glDeleteTextures(1, &v.tex);
-            }
-            glDeleteProgram(self.bg_prog.prog);
-            glDeleteProgram(self.rect_prog.prog);
-            glDeleteProgram(self.tex_prog.prog);
             eglMakeCurrent(self.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
             if self.surface != EGL_NO_SURFACE {
                 eglDestroySurface(self.display, self.surface);
