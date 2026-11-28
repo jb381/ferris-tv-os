@@ -1,13 +1,13 @@
 [package]
-name = "rust-tv-home"
-version = "0.3.0"
+name = "ferris-tv-os"
+version = "0.4.0"
 edition = "2021"
-description = "Ultra-minimal, zero-Java, zero-tracking, OpenGL ES 2.0 Android TV launcher written in pure Rust"
+description = "FerrisTV OS — ultra-minimal, zero-Java, zero-tracking, OpenGL ES 2.0 Android TV shell written in pure Rust"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/jb381/rust-tv-home"
+repository = "https://github.com/jb381/ferris-tv-os"
 
 [lib]
-name = "rust_tv_home"
+name = "ferris_tv_os"
 crate-type = ["cdylib"]
 
 [dependencies]

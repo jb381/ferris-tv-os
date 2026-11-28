@@ -1,20 +1,20 @@
-# Rust Home
+# FerrisTV OS
 
-An ultra-minimal, **100% pure-Rust** Android TV / Google TV launcher rendered directly on the GPU with **EGL + OpenGL ES 2.0**.
+An ultra-minimal, **100% pure-Rust** shell / home launcher for Android TV & Google TV rendered directly on the GPU with **EGL + OpenGL ES 2.0**.
 
 - **Zero Java / Kotlin / Flutter / DEX bytecode** (`android:hasCode="false"` — just a native Rust `cdylib` inside an APK)
 - **Zero Internet permission** — requests only `QUERY_ALL_PACKAGES` to list installed apps
-- **~1.5 MB** per-ABI APK (`armeabi-v7a` & `arm64-v8a`)
+- **~1.7 MB** per-ABI APK (`armeabi-v7a` & `arm64-v8a`, or 3.6 MB universal)
 - **~2.7 ms/frame** on a budget 2 GB Realtek/Mali TV (locked 60 FPS), **0.0% idle CPU**
 - **Ferris startup splash** on cold boot + Ferris badge in the header
 - **Dynamic HDMI input discovery** via Android's `TvInputManager` (automatically surfaces your connected HDMI device and its custom label, e.g. Apple TV / PS5)
 
-![Rust Home running on TCL Google TV](docs/screenshot-home.png)
+![FerrisTV OS running on TCL Google TV](docs/screenshot-home.png)
 
 <details>
 <summary>Ferris boot splash screenshot</summary>
 
-![Rust Home Ferris boot splash](docs/screenshot-splash.png)
+![FerrisTV OS boot splash](docs/screenshot-splash.png)
 
 </details>
 
@@ -24,9 +24,9 @@ An ultra-minimal, **100% pure-Rust** Android TV / Google TV launcher rendered di
 
 Stock Google TV on a 2 GB Smart TV routinely burns **~550+ MB** of RAM just on the ad-filled Home screen (`launcherx`) and Ambient Mode (`dreamx`), plus OEM telemetry and recommendation services.
 
-Rust Home replaces all of it with a single self-contained native binary:
+FerrisTV OS replaces the TV home shell with a single self-contained native binary:
 
-| Metric (measured on TCL G07, 2 GB RAM, 32-bit ARMv7) | Stock Google TV Home + Ambient | Rust Home |
+| Metric (measured on TCL G07, 2 GB RAM, 32-bit ARMv7) | Stock Google TV Home + Ambient | FerrisTV OS |
 |---|---|---|
 | Render engine | Android Views / Web / Ads | Pure Rust + OpenGL ES 2.0 SDF shaders |
 | Frame time on D-pad navigation | Laggy / GC stutters | **2.6 – 4.0 ms** (60 FPS) |
@@ -38,15 +38,15 @@ Rust Home replaces all of it with a single self-contained native binary:
 
 ## Install via ADB
 
-Download an APK from [Releases](https://github.com/jb381/rust-tv-home/releases) (`universal`, `armeabi-v7a` for 32-bit TVs, or `arm64-v8a` for 64-bit devices like Nvidia Shield):
+Download an APK from [Releases](https://github.com/jb381/ferris-tv-os/releases) (`universal`, `armeabi-v7a` for 32-bit TVs, or `arm64-v8a` for 64-bit devices like Nvidia Shield):
 
 ```sh
 adb connect <TV_IP>:5555
-adb install -r rust-tv-home-universal.apk
+adb install -r ferris-tv-os-universal.apk
 
 # Set as default HOME role
-adb shell cmd role add-role-holder --user 0 android.app.role.HOME dev.rusthome.tv
-adb shell cmd package set-home-activity --user 0 dev.rusthome.tv/android.app.NativeActivity
+adb shell cmd role add-role-holder --user 0 android.app.role.HOME dev.ferristv.os
+adb shell cmd package set-home-activity --user 0 dev.ferristv.os/android.app.NativeActivity
 ```
 
 > **Note for Google TV (Android 11+):** If the physical **Home** button still opens stock Google TV or `setupwraith/.RecoveryActivity`, see [docs/debloat-tcl-g07.md](docs/debloat-tcl-g07.md) for safe instructions (including the important Wi-Fi ownership check before disabling `setupwraith`).

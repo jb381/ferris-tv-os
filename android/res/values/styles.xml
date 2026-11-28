@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.RustHome" parent="@android:style/Theme.Black.NoTitleBar.Fullscreen">
+    <style name="Theme.FerrisTv" parent="@android:style/Theme.Black.NoTitleBar.Fullscreen">
         <item name="android:windowBackground">@drawable/splash_bg</item>
     </style>
 </resources>

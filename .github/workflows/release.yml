@@ -37,19 +37,19 @@ jobs:
       - name: Build APKs (universal, armv7, arm64)
         run: |
           chmod +x scripts/build-apk.sh
-          ./scripts/build-apk.sh --abi universal --out build/rust-tv-home-universal.apk
-          ./scripts/build-apk.sh --abi armv7     --out build/rust-tv-home-armeabi-v7a.apk
-          ./scripts/build-apk.sh --abi arm64     --out build/rust-tv-home-arm64-v8a.apk
+          ./scripts/build-apk.sh --abi universal --out build/ferris-tv-os-universal.apk
+          ./scripts/build-apk.sh --abi armv7     --out build/ferris-tv-os-armeabi-v7a.apk
+          ./scripts/build-apk.sh --abi arm64     --out build/ferris-tv-os-arm64-v8a.apk
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: rust-tv-home-apks
-          path: build/rust-tv-home-*.apk
+          name: ferris-tv-os-apks
+          path: build/ferris-tv-os-*.apk
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: build/rust-tv-home-*.apk
+          files: build/ferris-tv-os-*.apk
           generate_release_notes: true

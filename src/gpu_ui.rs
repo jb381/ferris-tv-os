@@ -529,7 +529,7 @@ impl GpuRenderer {
             );
         }
 
-        let (ttex, tw, th) = self.get_or_build_text("RUST HOME", 36.0, true);
+        let (ttex, tw, th) = self.get_or_build_text("FERRIS TV OS", 38.0, true);
         self.draw_tex(
             ttex,
             (WIDTH - tw) * 0.5,
@@ -778,7 +778,7 @@ impl GpuRenderer {
         };
 
         let title_w = self.draw_text(
-            "RUST HOME",
+            "FERRIS TV OS",
             title_x,
             top_y + 6.0,
             28.0,

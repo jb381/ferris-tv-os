@@ -11,7 +11,7 @@ Always use `adb shell pm disable-user --user 0 <pkg>` instead of uninstalling sy
 2. **Check Wi-Fi ownership BEFORE disabling `com.google.android.tungsten.setupwraith`**
    - On Google TV, `setupwraith/.RecoveryActivity` has `priority=1` and will hijack the physical **Home** button once `launcherx` is disabled.
    - However, if you originally connected to Wi-Fi during Google TV first-time setup, `setupwraith` owns that saved Wi-Fi profile (`dumpsys wifi | grep cname=`). Disabling it before transferring ownership can drop your Wi-Fi!
-   - **Fix:** Open **Settings → Network & Internet**, forget and reconnect to your Wi-Fi once so `com.android.tv.settings` owns the saved network (`cname=com.android.tv.settings`). Then disabling `setupwraith` is safe and permanently hands the physical **Home** button to Rust Home.
+   - **Fix:** Open **Settings → Network & Internet**, forget and reconnect to your Wi-Fi once so `com.android.tv.settings` owns the saved network (`cname=com.android.tv.settings`). Then disabling `setupwraith` is safe and permanently hands the physical **Home** button to FerrisTV OS.
 3. **Keep core TV hardware packages:**
    - `com.tcl.tv`, `com.tcl.tvinput`, `com.tvos`, `com.tcl.settings`, `com.tcl.system.server`, `com.tcl.providers.config`, `com.tcl.autopair`, `com.tcl.keyhelp`, `com.tcl.initsetup`, `com.tcl.suspension`, `com.android.tv.settings`, `com.android.systemui`, `com.android.bluetooth`.
 
@@ -42,7 +42,7 @@ done
 *(Note: `com.tcl.ttvs` includes Samba ACR permissions and TCL's OTA update checker. Re-enable briefly only if you want to check for firmware updates. Only disable `com.tcl.android.webview` if `adb shell dumpsys webviewupdate` confirms `com.google.android.webview` is active.)*
 
 ### Tier 2 — Stock Google TV Launcher, Ambient Mode & Unused Android Services
-*(Install Rust Home FIRST before disabling `launcherx`!)*
+*(Install FerrisTV OS FIRST before disabling `launcherx`!)*
 ```sh
 for pkg in \
   android.autoinstalls.config.google.gtvpai \

@@ -155,7 +155,7 @@ extern "C" {
 
 pub fn log_info(msg: &str) {
     if let (Ok(tag), Ok(text)) = (
-        std::ffi::CString::new("RustHome"),
+        std::ffi::CString::new("FerrisTvOS"),
         std::ffi::CString::new(msg),
     ) {
         unsafe {

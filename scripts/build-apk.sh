@@ -63,7 +63,7 @@ export PATH="$BT:$NDK_BIN:$PATH"
 
 BUILD="$ROOT/build/$ABI"
 mkdir -p "$BUILD"
-OUT_APK="${OUT_APK:-$ROOT/build/rust-tv-home-${ABI}.apk}"
+OUT_APK="${OUT_APK:-$ROOT/build/ferris-tv-os-${ABI}.apk}"
 
 build_target() {
   local rust_triple="$1"
@@ -83,17 +83,17 @@ SO_ENTRIES=()
 case "$ABI" in
   armv7)
     build_target "armv7-linux-androideabi" "armv7a-linux-androideabi"
-    SO_ENTRIES+=("armeabi-v7a:$ROOT/target/armv7-linux-androideabi/release/librust_tv_home.so")
+    SO_ENTRIES+=("armeabi-v7a:$ROOT/target/armv7-linux-androideabi/release/libferris_tv_os.so")
     ;;
   arm64)
     build_target "aarch64-linux-android" "aarch64-linux-android"
-    SO_ENTRIES+=("arm64-v8a:$ROOT/target/aarch64-linux-android/release/librust_tv_home.so")
+    SO_ENTRIES+=("arm64-v8a:$ROOT/target/aarch64-linux-android/release/libferris_tv_os.so")
     ;;
   universal)
     build_target "armv7-linux-androideabi" "armv7a-linux-androideabi"
     build_target "aarch64-linux-android" "aarch64-linux-android"
-    SO_ENTRIES+=("armeabi-v7a:$ROOT/target/armv7-linux-androideabi/release/librust_tv_home.so")
-    SO_ENTRIES+=("arm64-v8a:$ROOT/target/aarch64-linux-android/release/librust_tv_home.so")
+    SO_ENTRIES+=("armeabi-v7a:$ROOT/target/armv7-linux-androideabi/release/libferris_tv_os.so")
+    SO_ENTRIES+=("arm64-v8a:$ROOT/target/aarch64-linux-android/release/libferris_tv_os.so")
     ;;
   *)
     echo "Unsupported --abi '$ABI' (expected universal, armv7, or arm64)" >&2
@@ -115,15 +115,15 @@ apk_path = sys.argv[1]
 with zipfile.ZipFile(apk_path, "a") as z:
     for spec in sys.argv[2:]:
         abi, so_path = spec.split(":", 1)
-        z.write(so_path, f"lib/{abi}/librust_tv_home.so", compress_type=zipfile.ZIP_STORED)
+        z.write(so_path, f"lib/{abi}/libferris_tv_os.so", compress_type=zipfile.ZIP_STORED)
 PY
 
 echo "=== Aligning & Signing APK ==="
 "$BT/zipalign" -f -p 4 "$BUILD/unaligned.apk" "$BUILD/aligned.apk"
 
-KEYSTORE="${KEYSTORE_PATH:-$ROOT/build/debug-rusthome.jks}"
-KEYPASS="${KEYSTORE_PASS:-rusthome123}"
-ALIAS="${KEY_ALIAS:-rusthome}"
+KEYSTORE="${KEYSTORE_PATH:-$ROOT/build/debug-ferristv.jks}"
+KEYPASS="${KEYSTORE_PASS:-ferristv123}"
+ALIAS="${KEY_ALIAS:-ferristv}"
 
 if [[ ! -f "$KEYSTORE" ]]; then
   keytool -genkeypair -noprompt \
@@ -132,7 +132,7 @@ if [[ ! -f "$KEYSTORE" ]]; then
     -keypass "$KEYPASS" \
     -alias "$ALIAS" \
     -keyalg RSA -keysize 2048 -validity 10000 \
-    -dname "CN=Rust Home, OU=TV, O=OpenSource, L=Local, ST=Local, C=DE"
+    -dname "CN=FerrisTV OS, OU=TV, O=OpenSource, L=Local, ST=Local, C=DE"
 fi
 
 "$BT/apksigner" sign \

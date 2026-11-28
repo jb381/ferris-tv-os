@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="dev.rusthome.tv"
-    android:versionCode="3"
-    android:versionName="0.3.0">
+    package="dev.ferristv.os"
+    android:versionCode="4"
+    android:versionName="0.4.0">
 
     <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="30" />
 
@@ -13,15 +13,15 @@
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
 
     <application
-        android:label="Rust Home"
+        android:label="FerrisTV OS"
         android:hasCode="false"
         android:icon="@drawable/icon"
         android:banner="@drawable/banner"
-        android:theme="@style/Theme.RustHome">
+        android:theme="@style/Theme.FerrisTv">
 
         <activity
             android:name="android.app.NativeActivity"
-            android:label="Rust Home"
+            android:label="FerrisTV OS"
             android:launchMode="singleTask"
             android:clearTaskOnLaunch="true"
             android:stateNotNeeded="true"
@@ -29,7 +29,7 @@
             android:configChanges="orientation|keyboardHidden|screenSize|navigation|keyboard|uiMode"
             android:exported="true">
 
-            <meta-data android:name="android.app.lib_name" android:value="rust_tv_home" />
+            <meta-data android:name="android.app.lib_name" android:value="ferris_tv_os" />
 
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

@@ -350,6 +350,7 @@ pub fn load_apps(app: &AndroidApp) -> Vec<TvApp> {
     };
 
     let mut seen = HashSet::new();
+    seen.insert("dev.ferristv.os".to_string());
     seen.insert("dev.rusthome.tv".to_string());
     seen.insert("com.tcl.initsetup".to_string());
 
