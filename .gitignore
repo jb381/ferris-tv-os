@@ -1,4 +1,5 @@
 /target
+/ferris-store/target
 /build
 *.apk
 *.idsig

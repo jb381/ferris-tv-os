@@ -13,13 +13,32 @@ An ultra-minimal, **100% pure-Rust** shell / home launcher for Android TV & Goog
 ![FerrisTV OS running on TCL Google TV](docs/screenshot-home.png)
 
 <details>
-<summary>Ferris boot splash & in-app MENU options modal</summary>
+<summary>Ferris boot splash, MENU options modal & Ferris Store (GitHub sideloader)</summary>
 
 ![FerrisTV OS boot splash](docs/screenshot-splash.png)
 
 ![FerrisTV OS options modal](docs/screenshot-menu.png)
 
+![Ferris Store GitHub Releases sideloader](docs/screenshot-store.png)
+
 </details>
+
+---
+
+## Companion App: Ferris Store (GitHub Sideloader)
+
+To keep **FerrisTV OS** provably **100% offline** (zero Internet permission), GitHub Releases sideloading lives in an optional pure-Rust companion app: **`ferris-store`** (`dev.ferristv.store`, **661 KB** ARMv7 / **873 KB** ARM64, also `android:hasCode="false"`).
+
+- **Curated open-source TV catalog:** SmartTube, FerrisTV OS (self-update!), Jellyfin TV, Moonlight, Nova Video Player, Aerial Views, Obtainium
+- **Custom GitHub repos from your remote:** Built-in on-TV D-pad keyboard (`+ Add GitHub Repo`) to install from any `owner/repo`
+- **Auto-ABI selection:** Reads `Build.SUPPORTED_ABIS` and grabs the right `armeabi-v7a` / `arm64-v8a` / `universal` APK automatically
+- **Zero-Java installs:** Streams APKs via Android's `HttpsURLConnection` directly into `PackageInstaller.Session`
+
+```sh
+adb install -r ferris-store-universal.apk
+# Optional: pre-grant unknown-apps install permission so installs work immediately
+adb shell appops set --user 0 dev.ferristv.store REQUEST_INSTALL_PACKAGES allow
+```
 
 ---
 

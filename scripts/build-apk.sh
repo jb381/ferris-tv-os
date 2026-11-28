@@ -3,22 +3,24 @@ set -euo pipefail
 
 # Build a signed pure-Rust Android TV APK (zero Java/DEX, android:hasCode="false").
 # Usage:
-#   ./scripts/build-apk.sh [--abi universal|armv7|arm64] [--out path/to/output.apk]
+#   ./scripts/build-apk.sh [--app os|store] [--abi universal|armv7|arm64] [--out path/to/output.apk]
 #
 # Environment variables:
 #   ANDROID_NDK_HOME  Path to Android NDK (e.g. .../android-ndk-r27c)
 #   ANDROID_SDK_ROOT  Path to Android SDK containing platforms/android-30+ and build-tools/
 #   JAVA_HOME         Optional JDK/JRE path (for keytool & apksigner)
 #   KEYSTORE_PATH     Optional path to signing .jks keystore (auto-generated in build/ if unset)
-#   KEYSTORE_PASS     Optional keystore password (default: rusthome123)
-#   KEY_ALIAS         Optional key alias (default: rusthome)
+#   KEYSTORE_PASS     Optional keystore password (default: ferristv123)
+#   KEY_ALIAS         Optional key alias (default: ferristv)
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+APP="os"
 ABI="universal"
 OUT_APK=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --app) APP="$2"; shift 2 ;;
     --abi) ABI="$2"; shift 2 ;;
     --out) OUT_APK="$2"; shift 2 ;;
     -h|--help)
@@ -28,6 +30,23 @@ while [[ $# -gt 0 ]]; do
     *) echo "Unknown arg: $1" >&2; exit 1 ;;
   esac
 done
+
+case "$APP" in
+  os)
+    CRATE_DIR="$ROOT"
+    LIB_NAME="libferris_tv_os.so"
+    APK_PREFIX="ferris-tv-os"
+    ;;
+  store)
+    CRATE_DIR="$ROOT/ferris-store"
+    LIB_NAME="libferris_store.so"
+    APK_PREFIX="ferris-store"
+    ;;
+  *)
+    echo "Unsupported --app '$APP' (expected os or store)" >&2
+    exit 1
+    ;;
+esac
 
 NDK="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
 SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
@@ -61,18 +80,18 @@ if [[ -n "${JAVA_HOME:-}" && -d "$JAVA_HOME/bin" ]]; then
 fi
 export PATH="$BT:$NDK_BIN:$PATH"
 
-BUILD="$ROOT/build/$ABI"
+BUILD="$ROOT/build/${APK_PREFIX}-${ABI}"
 mkdir -p "$BUILD"
-OUT_APK="${OUT_APK:-$ROOT/build/ferris-tv-os-${ABI}.apk}"
+OUT_APK="${OUT_APK:-$ROOT/build/${APK_PREFIX}-${ABI}.apk}"
 
 build_target() {
   local rust_triple="$1"
   local clang_prefix="$2"
-  echo "=== Compiling Rust ($rust_triple) ==="
+  echo "=== Compiling Rust $APK_PREFIX ($rust_triple) ==="
   local env_triple
   env_triple="$(echo "$rust_triple" | tr '[:lower:]-' '[:upper:]_')"
   (
-    cd "$ROOT"
+    cd "$CRATE_DIR"
     eval "export CARGO_TARGET_${env_triple}_LINKER=\"$NDK_BIN/${clang_prefix}30-clang\""
     eval "export CARGO_TARGET_${env_triple}_AR=\"$NDK_BIN/llvm-ar\""
     cargo build --release --target "$rust_triple"
@@ -83,17 +102,17 @@ SO_ENTRIES=()
 case "$ABI" in
   armv7)
     build_target "armv7-linux-androideabi" "armv7a-linux-androideabi"
-    SO_ENTRIES+=("armeabi-v7a:$ROOT/target/armv7-linux-androideabi/release/libferris_tv_os.so")
+    SO_ENTRIES+=("armeabi-v7a:$CRATE_DIR/target/armv7-linux-androideabi/release/$LIB_NAME")
     ;;
   arm64)
     build_target "aarch64-linux-android" "aarch64-linux-android"
-    SO_ENTRIES+=("arm64-v8a:$ROOT/target/aarch64-linux-android/release/libferris_tv_os.so")
+    SO_ENTRIES+=("arm64-v8a:$CRATE_DIR/target/aarch64-linux-android/release/$LIB_NAME")
     ;;
   universal)
     build_target "armv7-linux-androideabi" "armv7a-linux-androideabi"
     build_target "aarch64-linux-android" "aarch64-linux-android"
-    SO_ENTRIES+=("armeabi-v7a:$ROOT/target/armv7-linux-androideabi/release/libferris_tv_os.so")
-    SO_ENTRIES+=("arm64-v8a:$ROOT/target/aarch64-linux-android/release/libferris_tv_os.so")
+    SO_ENTRIES+=("armeabi-v7a:$CRATE_DIR/target/armv7-linux-androideabi/release/$LIB_NAME")
+    SO_ENTRIES+=("arm64-v8a:$CRATE_DIR/target/aarch64-linux-android/release/$LIB_NAME")
     ;;
   *)
     echo "Unsupported --abi '$ABI' (expected universal, armv7, or arm64)" >&2
@@ -101,21 +120,21 @@ case "$ABI" in
     ;;
 esac
 
-echo "=== Packaging APK with aapt2 ==="
-"$BT/aapt2" compile --dir "$ROOT/android/res" -o "$BUILD/res.zip"
+echo "=== Packaging $APK_PREFIX APK with aapt2 ==="
+"$BT/aapt2" compile --dir "$CRATE_DIR/android/res" -o "$BUILD/res.zip"
 "$BT/aapt2" link \
   -I "$PLAT" \
-  --manifest "$ROOT/android/AndroidManifest.xml" \
+  --manifest "$CRATE_DIR/android/AndroidManifest.xml" \
   -o "$BUILD/unaligned.apk" \
   "$BUILD/res.zip"
 
-python3 - "$BUILD/unaligned.apk" "${SO_ENTRIES[@]}" <<'PY'
+python3 - "$BUILD/unaligned.apk" "$LIB_NAME" "${SO_ENTRIES[@]}" <<'PY'
 import sys, zipfile
-apk_path = sys.argv[1]
+apk_path, lib_name = sys.argv[1], sys.argv[2]
 with zipfile.ZipFile(apk_path, "a") as z:
-    for spec in sys.argv[2:]:
+    for spec in sys.argv[3:]:
         abi, so_path = spec.split(":", 1)
-        z.write(so_path, f"lib/{abi}/libferris_tv_os.so", compress_type=zipfile.ZIP_STORED)
+        z.write(so_path, f"lib/{abi}/{lib_name}", compress_type=zipfile.ZIP_STORED)
 PY
 
 echo "=== Aligning & Signing APK ==="
@@ -143,5 +162,5 @@ fi
   --out "$OUT_APK" \
   "$BUILD/aligned.apk"
 
-"$BT/apksigner" verify --verbose "$OUT_APK" | head -n 8
+"$BT/apksigner" verify --verbose "$OUT_APK" | head -n 6
 ls -lh "$OUT_APK"
