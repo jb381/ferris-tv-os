@@ -4,7 +4,7 @@ mod gles;
 mod store_ui;
 
 use android_activity::input::{InputEvent, KeyAction, Keycode};
-use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
+use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent, WindowManagerFlags};
 use android_net::{
     check_and_forward_installer_intent, clear_window_background, decode_icon_bytes_via_android,
     get_app_dirs, get_installed_version, get_primary_abi, http_download_to_file, http_get_bytes,
@@ -13,12 +13,14 @@ use android_net::{
     uninstall_package,
 };
 use catalog::{
-    default_catalog, load_custom_repos, make_custom_entry, pick_best_apk, pick_best_apk_from_html,
-    save_custom_repos, CatalogEntry, ReleaseAsset, RgbaIcon,
+    default_catalog, load_custom_repos, load_release_cache, make_custom_entry, pick_best_apk,
+    pick_best_apk_from_html, save_custom_repos, save_release_cache, CatalogEntry, ReleaseAsset,
+    RgbaIcon,
 };
 use gles::{log_info, EGLNativeWindowType};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use store_ui::{
@@ -27,6 +29,13 @@ use store_ui::{
 };
 
 const GLIDE_DURATION: Duration = Duration::from_millis(120);
+const RELEASE_CACHE_TTL_SECS: u64 = 15 * 60; // 15 minutes
+
+struct PendingInstall {
+    apk_path: PathBuf,
+    app_name: String,
+    tag: String,
+}
 
 struct SharedWorker {
     checking_updates: bool,
@@ -34,8 +43,10 @@ struct SharedWorker {
     status: String,
     progress: Option<DownloadProgress>,
     release_updates: Vec<(String, ReleaseAsset)>,
+    save_cache_needed: bool,
     learned_packages: Vec<(String, String)>,
     icon_updates: Vec<(String, RgbaIcon)>,
+    pending_install: Option<PendingInstall>,
     dirty: bool,
 }
 
@@ -198,35 +209,41 @@ fn spawn_fetch_icons(
 
     std::thread::spawn(move || {
         let _ = std::fs::create_dir_all(&icon_cache_dir);
-        for (entry_id, url) in jobs {
-            let cache_file = icon_cache_dir.join(format!("{}.img", sanitize_filename(&entry_id)));
+        // Fetch icons in parallel so cold starts populate all artwork in <1s!
+        std::thread::scope(|s| {
+            for (entry_id, url) in jobs {
+                let dir = &icon_cache_dir;
+                let shared_ref = &shared;
+                s.spawn(move || {
+                    let cache_file = dir.join(format!("{}.img", sanitize_filename(&entry_id)));
 
-            // Try cached icon first; if corrupt/undecodable, delete and re-fetch once
-            let mut decoded = None;
-            if let Ok(cached) = std::fs::read(&cache_file) {
-                if !cached.is_empty() {
-                    decoded = decode_icon_bytes_via_android(vm_raw, &cached);
-                }
-                if decoded.is_none() {
-                    let _ = std::fs::remove_file(&cache_file);
-                }
-            }
-
-            if decoded.is_none() {
-                if let Ok(raw) = http_get_bytes(vm_raw, &url) {
-                    if let Some(icon) = decode_icon_bytes_via_android(vm_raw, &raw) {
-                        let _ = std::fs::write(&cache_file, &raw);
-                        decoded = Some(icon);
+                    let mut decoded = None;
+                    if let Ok(cached) = std::fs::read(&cache_file) {
+                        if !cached.is_empty() {
+                            decoded = decode_icon_bytes_via_android(vm_raw, &cached);
+                        }
+                        if decoded.is_none() {
+                            let _ = std::fs::remove_file(&cache_file);
+                        }
                     }
-                }
-            }
 
-            if let Some(icon) = decoded {
-                let mut st = shared.lock().unwrap();
-                st.icon_updates.push((entry_id, icon));
-                st.dirty = true;
+                    if decoded.is_none() {
+                        if let Ok(raw) = http_get_bytes(vm_raw, &url) {
+                            if let Some(icon) = decode_icon_bytes_via_android(vm_raw, &raw) {
+                                let _ = std::fs::write(&cache_file, &raw);
+                                decoded = Some(icon);
+                            }
+                        }
+                    }
+
+                    if let Some(icon) = decoded {
+                        let mut st = shared_ref.lock().unwrap();
+                        st.icon_updates.push((entry_id, icon));
+                        st.dirty = true;
+                    }
+                });
             }
-        }
+        });
     });
 }
 
@@ -296,38 +313,79 @@ fn spawn_check_updates(
         }
         st.checking_updates = true;
         if !st.installing {
-            st.status = format!("Checking {} GitHub repositories...", jobs.len());
+            st.status = format!("Refreshing {} GitHub releases...", jobs.len());
         }
         st.dirty = true;
     }
 
     std::thread::spawn(move || {
-        // Cache release data per repo so FerrisTV OS + Ferris Store share 1 request!
-        let mut repo_cache: HashMap<String, Option<RepoReleaseData>> = HashMap::new();
-        let mut found = 0usize;
-        for (entry_id, repo, hint) in jobs {
-            let data_opt = repo_cache
-                .entry(repo.clone())
-                .or_insert_with(|| match fetch_repo_release_data(vm_raw, &repo) {
-                    Ok(d) => Some(d),
+        // Deduplicate unique repos and fetch ALL of them in parallel!
+        let mut unique_repos: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for (_, repo, _) in &jobs {
+            if seen.insert(repo.clone()) {
+                unique_repos.push(repo.clone());
+            }
+        }
+
+        let repo_results: Mutex<HashMap<String, RepoReleaseData>> = Mutex::new(HashMap::new());
+        std::thread::scope(|s| {
+            for repo in &unique_repos {
+                let results_ref = &repo_results;
+                s.spawn(move || match fetch_repo_release_data(vm_raw, repo) {
+                    Ok(data) => {
+                        results_ref.lock().unwrap().insert(repo.clone(), data);
+                    }
                     Err(e) => {
                         log_info(&format!("Release fetch failed for {}: {}", repo, e));
-                        None
                     }
                 });
-            if let Some(ref data) = data_opt {
+            }
+        });
+
+        let map = repo_results.into_inner().unwrap();
+        let mut found = 0usize;
+        let mut updates = Vec::new();
+        for (entry_id, repo, hint) in jobs {
+            if let Some(data) = map.get(&repo) {
                 if let Some(asset) = select_asset_from_data(data, &abi, hint.as_deref()) {
                     found += 1;
-                    let mut st = shared.lock().unwrap();
-                    st.release_updates.push((entry_id, asset));
-                    st.dirty = true;
+                    updates.push((entry_id, asset));
                 }
             }
         }
+
         let mut st = shared.lock().unwrap();
+        st.release_updates.extend(updates);
+        if found > 0 {
+            st.save_cache_needed = true;
+        }
         st.checking_updates = false;
         if !st.installing {
             st.status = format!("{} GitHub releases ready for {}", found, abi);
+        }
+        st.dirty = true;
+    });
+}
+
+fn spawn_commit_pending_install(
+    app: &AndroidApp,
+    pending: PendingInstall,
+    shared: Arc<Mutex<SharedWorker>>,
+) {
+    let Some((vm_raw, act_ref)) = make_activity_global_ref(app) else {
+        return;
+    };
+    std::thread::spawn(move || {
+        let res = install_apk_via_session(vm_raw, &act_ref, &pending.apk_path);
+        let mut st = shared.lock().unwrap();
+        match res {
+            Ok(()) => {
+                st.status = format!("Confirm install for {} ({})", pending.app_name, pending.tag);
+            }
+            Err(e) => {
+                st.status = format!("Error: {}", e);
+            }
         }
         st.dirty = true;
     });
@@ -339,6 +397,8 @@ fn spawn_install_repo(
     abi: String,
     cache_dir: PathBuf,
     shared: Arc<Mutex<SharedWorker>>,
+    cancel_flag: Arc<AtomicBool>,
+    in_foreground: Arc<AtomicBool>,
 ) {
     let Some((vm_raw, act_ref)) = make_activity_global_ref(app) else {
         return;
@@ -346,11 +406,13 @@ fn spawn_install_repo(
     {
         let mut st = shared.lock().unwrap();
         if st.installing {
-            st.status = "Another download is already in progress...".into();
+            st.status = "Download already in progress (press BACK to cancel)".into();
             st.dirty = true;
             return;
         }
+        cancel_flag.store(false, Ordering::Relaxed);
         st.installing = true;
+        st.pending_install = None;
         st.status = format!("Fetching latest release for {}...", entry.name);
         st.progress = Some(DownloadProgress {
             entry_id: entry.id.clone(),
@@ -380,6 +442,7 @@ fn spawn_install_repo(
                 {
                     let mut st = shared.lock().unwrap();
                     st.release_updates.push((entry.id.clone(), a.clone()));
+                    st.save_cache_needed = true;
                     st.dirty = true;
                 }
                 a
@@ -390,7 +453,7 @@ fn spawn_install_repo(
             let shared_cb = shared.clone();
             let mut last_tick = Instant::now();
 
-            http_download_to_file(vm_raw, &asset.url, &dest, |dl, tot| {
+            http_download_to_file(vm_raw, &asset.url, &dest, &cancel_flag, |dl, tot| {
                 if last_tick.elapsed() >= Duration::from_millis(80) || (tot > 0 && dl >= tot) {
                     last_tick = Instant::now();
                     let frac = if tot > 0 {
@@ -428,6 +491,20 @@ fn spawn_install_repo(
                 st.dirty = true;
             }
 
+            // If user navigated away during download, defer PackageInstaller commit until foreground!
+            if !in_foreground.load(Ordering::Relaxed) {
+                let mut st = shared.lock().unwrap();
+                st.pending_install = Some(PendingInstall {
+                    apk_path: dest,
+                    app_name: entry.name.clone(),
+                    tag: asset.tag.clone(),
+                });
+                return Ok(format!(
+                    "Downloaded {} ({}) — return to Ferris Store to install",
+                    entry.name, asset.tag
+                ));
+            }
+
             {
                 let mut st = shared.lock().unwrap();
                 st.progress = Some(DownloadProgress {
@@ -453,7 +530,11 @@ fn spawn_install_repo(
             }
             Err(err) => {
                 log_info(&format!("Install error: {}", err));
-                st.status = format!("Error: {}", err);
+                st.status = if err == "Download cancelled" {
+                    "Download cancelled".into()
+                } else {
+                    format!("Error: {}", err)
+                };
             }
         }
         st.dirty = true;
@@ -475,6 +556,7 @@ fn android_main(app: AndroidApp) {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/data/local/tmp"));
     let icon_cache_dir = cache_path.join("icons");
+    let release_cache_path = cache_path.join("releases_cache.json");
 
     let mut catalog = default_catalog();
     if let Some(ref p) = custom_path {
@@ -482,24 +564,53 @@ fn android_main(app: AndroidApp) {
     }
     refresh_installed_versions(&app, &mut catalog);
 
+    // Pre-populate from 15-minute disk cache for instant 0ms startup!
+    let (cached_releases, cache_fresh) =
+        load_release_cache(&release_cache_path, RELEASE_CACHE_TTL_SECS);
+    let mut cached_hits = 0usize;
+    for entry in catalog.iter_mut() {
+        if let Some(asset) = cached_releases.get(&entry.id) {
+            entry.latest_tag = Some(asset.tag.clone());
+            entry.apk_name = Some(asset.name.clone());
+            entry.apk_url = Some(asset.url.clone());
+            entry.apk_size = asset.size;
+            cached_hits += 1;
+        }
+    }
+    let all_cached_fresh = cache_fresh && cached_hits == catalog.len();
+
+    let initial_status = if all_cached_fresh {
+        format!("{} GitHub releases ready for {} (cached)", cached_hits, abi)
+    } else {
+        format!("Checking GitHub Releases for {}...", abi)
+    };
+
     let shared = Arc::new(Mutex::new(SharedWorker {
         checking_updates: false,
         installing: false,
-        status: format!("Checking GitHub Releases for {}...", abi),
+        status: initial_status,
         progress: None,
         release_updates: Vec::new(),
+        save_cache_needed: false,
         learned_packages: Vec::new(),
         icon_updates: Vec::new(),
+        pending_install: None,
         dirty: true,
     }));
 
-    // Fetch real app icons & latest GitHub releases in parallel on startup!
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let in_foreground = Arc::new(AtomicBool::new(true));
+
+    // Fetch real app icons in parallel on startup
     let initial_icon_jobs: Vec<(String, String)> = catalog
         .iter()
         .filter_map(|e| e.icon_url.as_ref().map(|u| (e.id.clone(), u.clone())))
         .collect();
     spawn_fetch_icons(&app, initial_icon_jobs, icon_cache_dir.clone(), shared.clone());
-    spawn_check_updates(&app, &catalog, abi.clone(), shared.clone());
+
+    if !all_cached_fresh {
+        spawn_check_updates(&app, &catalog, abi.clone(), shared.clone());
+    }
 
     let mut gpu: Option<StoreRenderer> = None;
     let mut focus = FocusZone::Catalog(0);
@@ -510,14 +621,35 @@ fn android_main(app: AndroidApp) {
 
     let mut window_ready = false;
     let mut bg_cleared = false;
+    let mut keep_screen_on = false;
     let mut needs_redraw = true;
     let mut should_quit = false;
 
     while !should_quit {
-        let worker_active = {
+        let (worker_active, is_installing) = {
             let st = shared.lock().unwrap();
-            st.checking_updates || st.installing || !st.icon_updates.is_empty()
+            (
+                st.checking_updates || st.installing || !st.icon_updates.is_empty(),
+                st.installing,
+            )
         };
+
+        // Keep TV awake while an APK is actively downloading
+        if is_installing != keep_screen_on {
+            keep_screen_on = is_installing;
+            if keep_screen_on {
+                app.set_window_flags(
+                    WindowManagerFlags::KEEP_SCREEN_ON,
+                    WindowManagerFlags::empty(),
+                );
+            } else {
+                app.set_window_flags(
+                    WindowManagerFlags::empty(),
+                    WindowManagerFlags::KEEP_SCREEN_ON,
+                );
+            }
+        }
+
         let animating = window_ready && (glide.is_animating() || worker_active);
         let timeout = if animating {
             Duration::from_millis(16)
@@ -557,8 +689,17 @@ fn android_main(app: AndroidApp) {
                     }
                     needs_redraw = true;
                 }
+                MainEvent::Pause | MainEvent::LostFocus => {
+                    in_foreground.store(false, Ordering::Relaxed);
+                }
                 MainEvent::Resume { .. } | MainEvent::GainedFocus => {
+                    in_foreground.store(true, Ordering::Relaxed);
                     refresh_installed_versions(&app, &mut catalog);
+                    // If a download finished while backgrounded, open installer now in foreground!
+                    let pending = shared.lock().unwrap().pending_install.take();
+                    if let Some(p) = pending {
+                        spawn_commit_pending_install(&app, p, shared.clone());
+                    }
                     needs_redraw = true;
                 }
                 MainEvent::Destroy => {
@@ -572,7 +713,22 @@ fn android_main(app: AndroidApp) {
                                     if key.action() == KeyAction::Down {
                                         let code = key.key_code();
 
-                                        // 1) App Action Modal (Open / Update / Uninstall / App Info / Remove Repo)
+                                        // 0) BACK cancels an active download cleanly without exiting!
+                                        if code == Keycode::Back
+                                            && add_modal.is_none()
+                                            && action_modal.is_none()
+                                        {
+                                            let mut st = shared.lock().unwrap();
+                                            if st.installing {
+                                                cancel_flag.store(true, Ordering::Relaxed);
+                                                st.status = "Cancelling download...".into();
+                                                st.dirty = true;
+                                                needs_redraw = true;
+                                                return InputStatus::Handled;
+                                            }
+                                        }
+
+                                        // 1) App Action Modal
                                         if let Some(ref mut m) = action_modal {
                                             match code {
                                                 Keycode::DpadUp => {
@@ -603,7 +759,8 @@ fn android_main(app: AndroidApp) {
                                                         match action {
                                                             AppAction::Open(pkg) => {
                                                                 if !launch_package(&app, &pkg) {
-                                                                    let mut st = shared.lock().unwrap();
+                                                                    let mut st =
+                                                                        shared.lock().unwrap();
                                                                     st.status = format!(
                                                                         "Could not launch {}",
                                                                         pkg
@@ -622,6 +779,8 @@ fn android_main(app: AndroidApp) {
                                                                         abi.clone(),
                                                                         cache_path.clone(),
                                                                         shared.clone(),
+                                                                        cancel_flag.clone(),
+                                                                        in_foreground.clone(),
                                                                     );
                                                                 }
                                                             }
@@ -949,19 +1108,19 @@ fn android_main(app: AndroidApp) {
                                                     FocusZone::Catalog(i) => {
                                                         if let Some(entry) = catalog.get(i) {
                                                             if entry.installed_version.is_some() {
-                                                                // Installed apps open clean action sheet (Open / Update / Uninstall / App Info)
                                                                 action_modal =
                                                                     Some(build_app_action_modal(
                                                                         i, entry,
                                                                     ));
                                                             } else {
-                                                                // Uninstalled apps start 1-click download & install!
                                                                 spawn_install_repo(
                                                                     &app,
                                                                     entry.clone_meta(),
                                                                     abi.clone(),
                                                                     cache_path.clone(),
                                                                     shared.clone(),
+                                                                    cancel_flag.clone(),
+                                                                    in_foreground.clone(),
                                                                 );
                                                             }
                                                             needs_redraw = true;
@@ -1002,7 +1161,7 @@ fn android_main(app: AndroidApp) {
         });
 
         let can_upload_gpu = window_ready && gpu.is_some();
-        let (status_msg, progress_opt, new_icons) = {
+        let (status_msg, progress_opt, new_icons, should_save_cache) = {
             let mut st = shared.lock().unwrap();
             if !st.release_updates.is_empty() {
                 for (entry_id, asset) in st.release_updates.drain(..) {
@@ -1014,6 +1173,9 @@ fn android_main(app: AndroidApp) {
                     }
                 }
             }
+            let save_cache = st.save_cache_needed;
+            st.save_cache_needed = false;
+
             if !st.learned_packages.is_empty() {
                 let mut custom_changed = false;
                 for (entry_id, pkg) in st.learned_packages.drain(..) {
@@ -1033,7 +1195,6 @@ fn android_main(app: AndroidApp) {
                 }
                 refresh_installed_versions(&app, &mut catalog);
             }
-            // CRITICAL: Only drain icons once EGL surface/context is active so icons are never dropped!
             let icons: Vec<(String, RgbaIcon)> = if can_upload_gpu {
                 st.icon_updates.drain(..).collect()
             } else {
@@ -1051,8 +1212,13 @@ fn android_main(app: AndroidApp) {
                     fraction: p.fraction,
                 }),
                 icons,
+                save_cache,
             )
         };
+
+        if should_save_cache {
+            save_release_cache(&release_cache_path, &catalog);
+        }
 
         if can_upload_gpu {
             if let Some(ref mut g) = gpu {

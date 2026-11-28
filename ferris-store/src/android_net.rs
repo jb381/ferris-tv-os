@@ -5,6 +5,7 @@ use jni::objects::{GlobalRef, JByteArray, JObject, JObjectArray, JString, JValue
 use jni::{JNIEnv, JavaVM};
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const FLAG_ACTIVITY_NEW_TASK: i32 = 0x1000_0000;
 const FLAG_ACTIVITY_MULTIPLE_TASK: i32 = 0x0800_0000;
@@ -652,11 +653,15 @@ pub fn http_download_to_file<F>(
     vm_raw: usize,
     url: &str,
     dest: &Path,
+    cancel: &AtomicBool,
     mut on_progress: F,
 ) -> Result<u64, String>
 where
     F: FnMut(u64, u64),
 {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Download cancelled".into());
+    }
     let vm = unsafe { JavaVM::from_raw(vm_raw as *mut jni::sys::JavaVM).map_err(|e| e.to_string())? };
     let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
     let (conn, code, content_len) =
@@ -682,6 +687,14 @@ where
     let mut downloaded: u64 = 0;
 
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = env.call_method(&stream, "close", "()V", &[]);
+            let _ = env.call_method(&conn, "disconnect", "()V", &[]);
+            let _ = env.exception_clear();
+            drop(file);
+            let _ = std::fs::remove_file(dest);
+            return Err("Download cancelled".into());
+        }
         let n = env
             .call_method(
                 &stream,

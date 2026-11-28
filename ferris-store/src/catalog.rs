@@ -1,5 +1,7 @@
-use serde_json::Value;
+use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub struct RgbaIcon {
     pub width: u32,
@@ -480,4 +482,82 @@ pub fn pick_best_apk_from_html(
         }
     }
     best.map(|(_, asset)| asset)
+}
+
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Loads cached release metadata from `cacheDir/releases_cache.json`.
+/// Returns `(entries_map, is_fresh)` so the UI can show cached versions at 0 ms
+/// even when stale, and skip network calls completely when fresh.
+pub fn load_release_cache(
+    path: &Path,
+    max_age_secs: u64,
+) -> (HashMap<String, ReleaseAsset>, bool) {
+    let mut map = HashMap::new();
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return (map, false);
+    };
+    let Ok(root) = serde_json::from_str::<Value>(&text) else {
+        return (map, false);
+    };
+    let updated_at = root.get("updated_at").and_then(|v| v.as_u64()).unwrap_or(0);
+    let age = now_epoch_secs().saturating_sub(updated_at);
+    let fresh = updated_at > 0 && age < max_age_secs;
+
+    if let Some(obj) = root.get("entries").and_then(|v| v.as_object()) {
+        for (id, item) in obj {
+            let Some(tag) = item.get("tag").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Some(url) = item.get("url").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let size = item.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+            map.insert(
+                id.clone(),
+                ReleaseAsset {
+                    tag: tag.to_string(),
+                    name: name.to_string(),
+                    url: url.to_string(),
+                    size,
+                },
+            );
+        }
+    }
+    (map, fresh)
+}
+
+pub fn save_release_cache(path: &Path, catalog: &[CatalogEntry]) {
+    let mut entries = serde_json::Map::new();
+    for e in catalog {
+        if let (Some(tag), Some(name), Some(url)) = (&e.latest_tag, &e.apk_name, &e.apk_url) {
+            entries.insert(
+                e.id.clone(),
+                json!({
+                    "tag": tag,
+                    "name": name,
+                    "url": url,
+                    "size": e.apk_size,
+                }),
+            );
+        }
+    }
+    if entries.is_empty() {
+        return;
+    }
+    let payload = json!({
+        "updated_at": now_epoch_secs(),
+        "entries": entries,
+    });
+    if let Ok(text) = serde_json::to_string(&payload) {
+        let _ = std::fs::write(path, text);
+    }
 }

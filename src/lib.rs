@@ -6,7 +6,8 @@ use android_activity::input::{InputEvent, KeyAction, Keycode};
 use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
 use android_bridge::{
     clear_window_background, discover_hdmi_inputs, get_files_dir, launch_action, launch_component,
-    launch_hdmi_input, list_launcher_packages, load_apps, open_app_info, uninstall_package, TvApp,
+    launch_hdmi_input, list_launcher_packages, load_apps, open_app_info, uninstall_package,
+    HdmiInput, TvApp,
 };
 use gles::{log_info, EGLNativeWindowType};
 use gpu_ui::{
@@ -70,21 +71,17 @@ fn read_status_badge() -> String {
         .map(|secs| {
             let mins = (secs as u64) / 60;
             if mins >= 60 {
-                format!("UP {}h{}m", mins / 60, mins % 60)
+                format!("up {}h {}m", mins / 60, mins % 60)
             } else {
-                format!("UP {}m", mins)
+                format!("up {}m", mins)
             }
         });
 
     match (avail_mb > 0, uptime_str) {
-        (true, Some(up)) => format!("{} MB FREE / {:.1} GB  ·  {}  ·  GLES2", avail_mb, total_gb, up),
-        (true, None) => format!("{} MB FREE / {:.1} GB  ·  GLES2", avail_mb, total_gb),
-        (false, _) => "GLES2  ·  ZERO TRACKING".to_string(),
+        (true, Some(up)) => format!("{} MB free / {:.1} GB  ·  {}  ·  GLES2", avail_mb, total_gb, up),
+        (true, None) => format!("{} MB free / {:.1} GB  ·  GLES2", avail_mb, total_gb),
+        (false, _) => "Pure Rust  ·  GLES2  ·  Offline".to_string(),
     }
-}
-
-fn hidden_file_path(app: &AndroidApp) -> Option<PathBuf> {
-    get_files_dir(app).map(|d| PathBuf::from(d).join("hidden_apps.txt"))
 }
 
 fn load_hidden_apps(path: Option<&PathBuf>) -> HashSet<String> {
@@ -107,9 +104,49 @@ fn save_hidden_apps(path: Option<&PathBuf>, hidden: &HashSet<String>) {
     let _ = std::fs::write(p, sorted.join("\n"));
 }
 
+fn load_pinned_apps(path: Option<&PathBuf>) -> Vec<String> {
+    let Some(p) = path else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(p) else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    text.lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty() && seen.insert(l.clone()))
+        .collect()
+}
+
+fn save_pinned_apps(path: Option<&PathBuf>, pinned: &[String]) {
+    let Some(p) = path else { return };
+    let _ = std::fs::write(p, pinned.join("\n"));
+}
+
+fn sort_apps_with_pins(apps: &mut [TvApp], pinned: &[String]) {
+    apps.sort_by(|a, b| {
+        let pa = pinned.iter().position(|p| p == &a.package);
+        let pb = pinned.iter().position(|p| p == &b.package);
+        match (pa, pb) {
+            (Some(ia), Some(ib)) => ia.cmp(&ib),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a.label.to_lowercase().cmp(&b.label.to_lowercase()),
+        }
+    });
+}
+
+fn hdmi_signature(inputs: &[HdmiInput]) -> Vec<(String, String, bool)> {
+    inputs
+        .iter()
+        .map(|h| (h.id.clone(), h.label.clone(), h.connected))
+        .collect()
+}
+
 fn build_context_modal(
     focus: FocusZone,
     apps: &[TvApp],
+    pinned_apps: &[String],
     hidden_count: usize,
 ) -> ModalMenu {
     let mut options = Vec::new();
@@ -117,6 +154,43 @@ fn build_context_modal(
         FocusZone::Apps(idx) => {
             if let Some(app) = apps.get(idx) {
                 options.push((format!("Open {}", app.label), ModalAction::LaunchApp(idx)));
+
+                if let Some(pin_pos) = pinned_apps.iter().position(|p| p == &app.package) {
+                    if pin_pos > 0 {
+                        options.push((
+                            "Move Earlier".to_string(),
+                            ModalAction::MovePinned {
+                                package: app.package.clone(),
+                                delta: -1,
+                            },
+                        ));
+                    }
+                    if pin_pos + 1 < pinned_apps.len() {
+                        options.push((
+                            "Move Later".to_string(),
+                            ModalAction::MovePinned {
+                                package: app.package.clone(),
+                                delta: 1,
+                            },
+                        ));
+                    }
+                    options.push((
+                        format!("Unpin {}", app.label),
+                        ModalAction::UnpinApp {
+                            package: app.package.clone(),
+                            label: app.label.clone(),
+                        },
+                    ));
+                } else {
+                    options.push((
+                        format!("Pin {} to Top", app.label),
+                        ModalAction::PinApp {
+                            package: app.package.clone(),
+                            label: app.label.clone(),
+                        },
+                    ));
+                }
+
                 options.push((
                     format!("Uninstall {}", app.label),
                     ModalAction::UninstallApp {
@@ -179,7 +253,6 @@ impl FocusGlide {
             return self.to;
         };
         let t = (t0.elapsed().as_secs_f32() / GLIDE_DURATION.as_secs_f32()).clamp(0.0, 1.0);
-        // Cubic ease-out for crisp tvOS-style settle
         let ease = 1.0 - (1.0 - t).powi(3);
         FocusRect::lerp(self.from, self.to, ease)
     }
@@ -210,10 +283,15 @@ impl FocusGlide {
 
 #[no_mangle]
 fn android_main(app: AndroidApp) {
-    let hidden_path = hidden_file_path(&app);
-    let mut hidden_apps = load_hidden_apps(hidden_path.as_ref());
+    let files_dir = get_files_dir(&app).map(PathBuf::from);
+    let hidden_path = files_dir.as_ref().map(|d| d.join("hidden_apps.txt"));
+    let pinned_path = files_dir.as_ref().map(|d| d.join("pinned_apps.txt"));
 
-    let hdmi_inputs = discover_hdmi_inputs(&app, 2);
+    let mut hidden_apps = load_hidden_apps(hidden_path.as_ref());
+    let mut pinned_apps = load_pinned_apps(pinned_path.as_ref());
+    let mut pinned_set: HashSet<String> = pinned_apps.iter().cloned().collect();
+
+    let mut hdmi_inputs = discover_hdmi_inputs(&app, 2);
     for h in &hdmi_inputs {
         log_info(&format!(
             "Discovered HDMI: {} ({}, connected={})",
@@ -222,6 +300,7 @@ fn android_main(app: AndroidApp) {
     }
     let mut quick_items = build_quick_items(&hdmi_inputs);
     let mut apps = load_apps(&app, &hidden_apps);
+    sort_apps_with_pins(&mut apps, &pinned_apps);
 
     let mut gpu: Option<GpuRenderer> = None;
     let mut apps_dirty = true;
@@ -284,12 +363,37 @@ fn android_main(app: AndroidApp) {
                 MainEvent::Resume { .. } | MainEvent::GainedFocus => {
                     status_badge = read_status_badge();
                     toast = None;
+
+                    // Auto-refresh HDMI inputs when returning Home (e.g. plugged in console/laptop)
+                    let fresh_hdmi = discover_hdmi_inputs(&app, 2);
+                    if hdmi_signature(&fresh_hdmi) != hdmi_signature(&hdmi_inputs) {
+                        hdmi_inputs = fresh_hdmi;
+                        quick_items = build_quick_items(&hdmi_inputs);
+                        if let FocusZone::Quick(i) = focus {
+                            if i >= quick_items.len() {
+                                focus = FocusZone::Quick(quick_items.len().saturating_sub(1));
+                            }
+                        }
+                        glide.snap_to(focus_rect_for(focus, quick_items.len()));
+                    }
+
+                    // Auto-refresh installed apps if any package was added or uninstalled
                     let mut cur_pkgs: Vec<String> =
                         apps.iter().map(|a| a.package.clone()).collect();
                     cur_pkgs.sort_unstable();
                     let fresh_pkgs = list_launcher_packages(&app, &hidden_apps);
                     if fresh_pkgs != cur_pkgs {
                         apps = load_apps(&app, &hidden_apps);
+                        // Prune uninstalled packages from pinned list
+                        let installed_set: HashSet<&str> =
+                            apps.iter().map(|a| a.package.as_str()).collect();
+                        let old_pin_len = pinned_apps.len();
+                        pinned_apps.retain(|p| installed_set.contains(p.as_str()));
+                        if pinned_apps.len() != old_pin_len {
+                            pinned_set = pinned_apps.iter().cloned().collect();
+                            save_pinned_apps(pinned_path.as_ref(), &pinned_apps);
+                        }
+                        sort_apps_with_pins(&mut apps, &pinned_apps);
                         apps_dirty = true;
                         if apps.is_empty() {
                             if matches!(focus, FocusZone::Apps(_)) {
@@ -378,6 +482,153 @@ fn android_main(app: AndroidApp) {
                                                                         );
                                                                     }
                                                                 }
+                                                                ModalAction::PinApp {
+                                                                    package,
+                                                                    label,
+                                                                } => {
+                                                                    if !pinned_apps
+                                                                        .iter()
+                                                                        .any(|p| p == &package)
+                                                                    {
+                                                                        pinned_apps.push(package.clone());
+                                                                        pinned_set.insert(package.clone());
+                                                                        save_pinned_apps(
+                                                                            pinned_path.as_ref(),
+                                                                            &pinned_apps,
+                                                                        );
+                                                                        apps = load_apps(
+                                                                            &app,
+                                                                            &hidden_apps,
+                                                                        );
+                                                                        sort_apps_with_pins(
+                                                                            &mut apps,
+                                                                            &pinned_apps,
+                                                                        );
+                                                                        apps_dirty = true;
+                                                                        if let Some(new_idx) = apps
+                                                                            .iter()
+                                                                            .position(|a| {
+                                                                                a.package == package
+                                                                            })
+                                                                        {
+                                                                            focus = FocusZone::Apps(
+                                                                                new_idx,
+                                                                            );
+                                                                            glide.snap_to(
+                                                                                focus_rect_for(
+                                                                                    focus,
+                                                                                    quick_items
+                                                                                        .len(),
+                                                                                ),
+                                                                            );
+                                                                        }
+                                                                        toast = Some((
+                                                                            format!(
+                                                                                "Pinned {}",
+                                                                                label
+                                                                            ),
+                                                                            Instant::now(),
+                                                                        ));
+                                                                    }
+                                                                }
+                                                                ModalAction::UnpinApp {
+                                                                    package,
+                                                                    label,
+                                                                } => {
+                                                                    pinned_apps
+                                                                        .retain(|p| p != &package);
+                                                                    pinned_set.remove(&package);
+                                                                    save_pinned_apps(
+                                                                        pinned_path.as_ref(),
+                                                                        &pinned_apps,
+                                                                    );
+                                                                    apps = load_apps(
+                                                                        &app,
+                                                                        &hidden_apps,
+                                                                    );
+                                                                    sort_apps_with_pins(
+                                                                        &mut apps,
+                                                                        &pinned_apps,
+                                                                    );
+                                                                    apps_dirty = true;
+                                                                    if let Some(new_idx) = apps
+                                                                        .iter()
+                                                                        .position(|a| {
+                                                                            a.package == package
+                                                                        })
+                                                                    {
+                                                                        focus = FocusZone::Apps(
+                                                                            new_idx,
+                                                                        );
+                                                                        glide.snap_to(
+                                                                            focus_rect_for(
+                                                                                focus,
+                                                                                quick_items.len(),
+                                                                            ),
+                                                                        );
+                                                                    }
+                                                                    toast = Some((
+                                                                        format!(
+                                                                            "Unpinned {}",
+                                                                            label
+                                                                        ),
+                                                                        Instant::now(),
+                                                                    ));
+                                                                }
+                                                                ModalAction::MovePinned {
+                                                                    package,
+                                                                    delta,
+                                                                } => {
+                                                                    if let Some(pos) = pinned_apps
+                                                                        .iter()
+                                                                        .position(|p| p == &package)
+                                                                    {
+                                                                        let target =
+                                                                            pos as isize + delta;
+                                                                        if target >= 0
+                                                                            && (target as usize)
+                                                                                < pinned_apps.len()
+                                                                        {
+                                                                            pinned_apps.swap(
+                                                                                pos,
+                                                                                target as usize,
+                                                                            );
+                                                                            save_pinned_apps(
+                                                                                pinned_path.as_ref(),
+                                                                                &pinned_apps,
+                                                                            );
+                                                                            apps = load_apps(
+                                                                                &app,
+                                                                                &hidden_apps,
+                                                                            );
+                                                                            sort_apps_with_pins(
+                                                                                &mut apps,
+                                                                                &pinned_apps,
+                                                                            );
+                                                                            apps_dirty = true;
+                                                                            if let Some(new_idx) =
+                                                                                apps.iter().position(
+                                                                                    |a| {
+                                                                                        a.package
+                                                                                            == package
+                                                                                    },
+                                                                                )
+                                                                            {
+                                                                                focus =
+                                                                                    FocusZone::Apps(
+                                                                                        new_idx,
+                                                                                    );
+                                                                                glide.snap_to(
+                                                                                    focus_rect_for(
+                                                                                        focus,
+                                                                                        quick_items
+                                                                                            .len(),
+                                                                                    ),
+                                                                                );
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
                                                                 ModalAction::UninstallApp {
                                                                     package,
                                                                     label,
@@ -406,6 +657,10 @@ fn android_main(app: AndroidApp) {
                                                                     apps = load_apps(
                                                                         &app,
                                                                         &hidden_apps,
+                                                                    );
+                                                                    sort_apps_with_pins(
+                                                                        &mut apps,
+                                                                        &pinned_apps,
                                                                     );
                                                                     apps_dirty = true;
                                                                     if apps.is_empty() {
@@ -438,6 +693,10 @@ fn android_main(app: AndroidApp) {
                                                                         &app,
                                                                         &hidden_apps,
                                                                     );
+                                                                    sort_apps_with_pins(
+                                                                        &mut apps,
+                                                                        &pinned_apps,
+                                                                    );
                                                                     apps_dirty = true;
                                                                     toast = Some((
                                                                         format!(
@@ -448,13 +707,17 @@ fn android_main(app: AndroidApp) {
                                                                     ));
                                                                 }
                                                                 ModalAction::Reload => {
-                                                                    let h =
+                                                                    hdmi_inputs =
                                                                         discover_hdmi_inputs(&app, 2);
                                                                     quick_items =
-                                                                        build_quick_items(&h);
+                                                                        build_quick_items(&hdmi_inputs);
                                                                     apps = load_apps(
                                                                         &app,
                                                                         &hidden_apps,
+                                                                    );
+                                                                    sort_apps_with_pins(
+                                                                        &mut apps,
+                                                                        &pinned_apps,
                                                                     );
                                                                     apps_dirty = true;
                                                                     focus = FocusZone::Quick(0);
@@ -598,6 +861,7 @@ fn android_main(app: AndroidApp) {
                                                     modal = Some(build_context_modal(
                                                         focus,
                                                         &apps,
+                                                        &pinned_apps,
                                                         hidden_apps.len(),
                                                     ));
                                                     needs_redraw = true;
@@ -679,6 +943,7 @@ fn android_main(app: AndroidApp) {
                 g.render(
                     &quick_items,
                     &apps,
+                    &pinned_set,
                     focus,
                     cur_rect,
                     &clock_str,

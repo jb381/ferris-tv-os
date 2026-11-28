@@ -942,6 +942,38 @@ impl StoreRenderer {
             );
         }
 
+        // Subtle right-edge scroll indicator when >4 rows (>8 apps) exist
+        let total_rows = catalog.len().div_ceil(CATALOG_COLS);
+        if total_rows > 4 {
+            let track_x = WIDTH - 48.0;
+            let track_y = 204.0;
+            let track_h = 4.0 * 164.0 + 3.0 * 24.0 - 16.0;
+            self.draw_rect(
+                track_x,
+                track_y,
+                6.0,
+                track_h,
+                3.0,
+                0.0,
+                [0.14, 0.16, 0.21, 1.0],
+                [0.0; 4],
+            );
+            let thumb_h = (track_h * (4.0 / total_rows as f32)).max(64.0);
+            let max_scroll = (total_rows - 4) as f32;
+            let frac = (scroll_row as f32 / max_scroll).clamp(0.0, 1.0);
+            let thumb_y = track_y + frac * (track_h - thumb_h);
+            self.draw_rect(
+                track_x,
+                thumb_y,
+                6.0,
+                thumb_h,
+                3.0,
+                0.0,
+                [0.86, 0.89, 0.96, 0.85],
+                [0.0; 4],
+            );
+        }
+
         // Clean minimal footer
         self.draw_rect(
             96.0,
@@ -961,7 +993,11 @@ impl StoreRenderer {
             false,
             [0.56, 0.61, 0.70, 1.0],
         );
-        let hint = "D-PAD Navigate   ·   OK Install / Manage   ·   MENU Options   ·   BACK Exit";
+        let hint = if progress.is_some() {
+            "Downloading...   ·   BACK Cancel Download"
+        } else {
+            "D-PAD Navigate   ·   OK Install / Manage   ·   MENU Options   ·   BACK Exit"
+        };
         let (ht, hw, hh) = self.get_or_build_text(hint, 17.0, false);
         self.draw_tex(ht, WIDTH - 96.0 - hw, 999.0, hw, hh, 0.0, [0.38, 0.42, 0.50, 1.0]);
 

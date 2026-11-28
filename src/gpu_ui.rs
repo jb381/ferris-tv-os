@@ -1,7 +1,7 @@
 use crate::android_bridge::{HdmiInput, TvApp};
 use crate::gles::*;
 use fontdue::{Font, FontSettings};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{c_void, CString};
 
 pub const WIDTH: f32 = 1920.0;
@@ -36,6 +36,9 @@ pub struct QuickItem {
 #[derive(Clone)]
 pub enum ModalAction {
     LaunchApp(usize),
+    PinApp { package: String, label: String },
+    UnpinApp { package: String, label: String },
+    MovePinned { package: String, delta: isize },
     UninstallApp { package: String, label: String },
     AppInfo(String),
     HideApp { package: String, label: String },
@@ -179,12 +182,10 @@ const BG_FRAG_SRC: &str = r#"
 precision mediump float;
 varying vec2 v_px;
 void main() {
-    vec2 d = (v_px - vec2(960.0, 40.0)) / 1050.0;
-    float dist = clamp(length(d), 0.0, 1.0);
-    float glow = (1.0 - dist) * (1.0 - dist);
-    vec3 base = vec3(0.031, 0.035, 0.051);
-    vec3 hi = vec3(0.094, 0.118, 0.180);
-    gl_FragColor = vec4(mix(base, hi, glow * 0.65), 1.0);
+    float t = clamp(v_px.y / 1080.0, 0.0, 1.0);
+    vec3 top = vec3(0.055, 0.060, 0.075);
+    vec3 bot = vec3(0.032, 0.035, 0.044);
+    gl_FragColor = vec4(mix(top, bot, t), 1.0);
 }
 "#;
 
@@ -657,6 +658,7 @@ impl GpuRenderer {
         &mut self,
         quick_items: &[QuickItem],
         apps: &[TvApp],
+        pinned_set: &HashSet<String>,
         focus: FocusZone,
         glide_rect: FocusRect,
         clock_str: &str,
@@ -670,7 +672,7 @@ impl GpuRenderer {
         }
         unsafe {
             glViewport(0, 0, self.surface_w, self.surface_h);
-            glClearColor(0.031, 0.035, 0.051, 1.0);
+            glClearColor(0.032, 0.035, 0.044, 1.0);
             glClear(GL_COLOR_BUFFER_BIT);
 
             glEnableVertexAttribArray(0);
@@ -691,18 +693,18 @@ impl GpuRenderer {
 
         self.draw_top_bar(clock_str, date_str, status_badge);
         self.draw_quick_row(quick_items, focus);
-        self.draw_apps_grid(apps, focus);
+        self.draw_apps_grid(apps, pinned_set, focus);
 
-        // Smoothly gliding 60 FPS focus ring + subtle ambient halo
+        // Smoothly gliding 60 FPS focus ring + subtle ambient halo (matches Ferris Store)
         if modal.is_none() {
             self.draw_rect(
-                glide_rect.x - 7.0,
-                glide_rect.y - 7.0,
-                glide_rect.w + 14.0,
-                glide_rect.h + 14.0,
-                glide_rect.radius + 5.0,
+                glide_rect.x - 6.0,
+                glide_rect.y - 6.0,
+                glide_rect.w + 12.0,
+                glide_rect.h + 12.0,
+                glide_rect.radius + 4.0,
                 0.0,
-                [1.0, 1.0, 1.0, 0.11],
+                [1.0, 1.0, 1.0, 0.09],
                 [0.0; 4],
             );
             self.draw_rect(
@@ -711,22 +713,10 @@ impl GpuRenderer {
                 glide_rect.w,
                 glide_rect.h,
                 glide_rect.radius,
-                3.4,
+                3.2,
                 [0.0; 4],
                 [0.98, 0.99, 1.0, 1.0],
             );
-            if matches!(focus, FocusZone::Apps(_)) {
-                self.draw_rect(
-                    glide_rect.x + glide_rect.w * 0.5 - 32.0,
-                    glide_rect.y + glide_rect.h - 8.0,
-                    64.0,
-                    4.0,
-                    2.0,
-                    0.0,
-                    [247.0 / 255.0, 76.0 / 255.0, 0.0, 1.0],
-                    [0.0; 4],
-                );
-            }
         }
 
         self.draw_footer(quick_items, apps, focus, status_toast);
@@ -886,56 +876,41 @@ impl GpuRenderer {
 
     fn draw_top_bar(&mut self, clock_str: &str, date_str: &str, status_badge: &str) {
         let left_x = 96.0;
-        let top_y = 64.0;
+        let top_y = 60.0;
 
         let title_x = if let Some((ftex, fw, fh)) = self.ferris_tex {
-            let icon_w = 46.0;
+            let icon_w = 50.0;
             let icon_h = icon_w * (fh / fw);
             self.draw_tex(
                 ftex,
                 left_x,
-                top_y + (40.0 - icon_h) * 0.5,
+                top_y + (52.0 - icon_h) * 0.5,
                 icon_w,
                 icon_h,
                 0.0,
                 [1.0, 1.0, 1.0, 1.0],
             );
-            left_x + icon_w + 14.0
+            left_x + icon_w + 16.0
         } else {
             left_x
         };
 
-        let title_w = self.draw_text(
-            "FERRIS TV OS",
+        // Quiet editorial header matching Ferris Store (no heavy bordered pill box!)
+        self.draw_text(
+            "FerrisTV OS",
             title_x,
-            top_y + 6.0,
-            28.0,
+            top_y - 1.0,
+            32.0,
             true,
-            [0.96, 0.97, 0.98, 1.0],
+            [0.98, 0.98, 0.99, 1.0],
         );
-
-        let pill_x = title_x + title_w + 26.0;
-        let pill_y = top_y + 2.0;
-        let (badge_tex, bw, bh) = self.get_or_build_text(status_badge, 17.5, false);
-        let pill_w = (bw + 30.0).max(200.0);
-        self.draw_rect(
-            pill_x,
-            pill_y,
-            pill_w,
-            36.0,
-            18.0,
-            1.2,
-            [0.078, 0.094, 0.133, 0.90],
-            [0.165, 0.188, 0.251, 1.0],
-        );
-        self.draw_tex(
-            badge_tex,
-            pill_x + 15.0,
-            pill_y + (36.0 - bh) * 0.5,
-            bw,
-            bh,
-            0.0,
-            [0.58, 0.63, 0.72, 1.0],
+        self.draw_text(
+            status_badge,
+            title_x,
+            top_y + 39.0,
+            17.0,
+            false,
+            [0.50, 0.54, 0.62, 1.0],
         );
 
         let right_x = WIDTH - 96.0;
@@ -943,32 +918,32 @@ impl GpuRenderer {
         self.draw_tex(
             ctex,
             right_x - cw,
-            top_y - 4.0,
+            top_y + 2.0,
             cw,
             ch,
             0.0,
             [0.97, 0.98, 0.99, 1.0],
         );
 
-        let (dtex, dw, dh) = self.get_or_build_text(date_str, 22.0, false);
+        let (dtex, dw, dh) = self.get_or_build_text(date_str, 21.0, false);
         self.draw_tex(
             dtex,
             right_x - cw - 24.0 - dw,
-            top_y + 10.0,
+            top_y + 16.0,
             dw,
             dh,
             0.0,
-            [0.52, 0.57, 0.65, 1.0],
+            [0.50, 0.54, 0.62, 1.0],
         );
 
         self.draw_rect(
             96.0,
-            134.0,
+            142.0,
             WIDTH - 192.0,
             1.0,
             0.0,
             0.0,
-            [0.125, 0.145, 0.196, 1.0],
+            [0.14, 0.16, 0.20, 1.0],
             [0.0; 4],
         );
     }
@@ -977,10 +952,10 @@ impl GpuRenderer {
         self.draw_text(
             "INPUTS & SYSTEM",
             96.0,
-            156.0,
-            16.0,
+            158.0,
+            15.5,
             true,
-            [0.45, 0.50, 0.58, 1.0],
+            [0.44, 0.49, 0.57, 1.0],
         );
 
         let n = quick_items.len().max(1);
@@ -994,21 +969,13 @@ impl GpuRenderer {
             let x = start_x + idx as f32 * (card_w + gap);
             let focused = focus == FocusZone::Quick(idx);
 
+            // Borderless matte elevation matching Ferris Store
             let bg = if focused {
-                [0.105, 0.125, 0.176, 1.0]
+                [0.135, 0.145, 0.185, 1.0]
             } else {
-                [0.067, 0.078, 0.114, 0.96]
+                [0.088, 0.094, 0.118, 1.0]
             };
-            self.draw_rect(
-                x,
-                y,
-                card_w,
-                card_h,
-                18.0,
-                1.5,
-                bg,
-                [0.135, 0.158, 0.220, 1.0],
-            );
+            self.draw_rect(x, y, card_w, card_h, 18.0, 0.0, bg, [0.0; 4]);
 
             let [ar, ag, ab] = item.accent;
             let bx = x + 22.0;
@@ -1019,9 +986,9 @@ impl GpuRenderer {
                 56.0,
                 56.0,
                 14.0,
-                1.5,
-                [ar, ag, ab, 0.15],
-                [ar, ag, ab, 0.55],
+                0.0,
+                [ar, ag, ab, 0.16],
+                [0.0; 4],
             );
 
             self.draw_quick_icon(&item.action, bx, by, [ar, ag, ab, 1.0]);
@@ -1106,17 +1073,26 @@ impl GpuRenderer {
         }
     }
 
-    fn draw_apps_grid(&mut self, apps: &[TvApp], focus: FocusZone) {
+    fn draw_apps_grid(
+        &mut self,
+        apps: &[TvApp],
+        pinned_set: &HashSet<String>,
+        focus: FocusZone,
+    ) {
         self.draw_text(
             "APPLICATIONS",
             96.0,
             334.0,
-            16.0,
+            15.5,
             true,
-            [0.45, 0.50, 0.58, 1.0],
+            [0.44, 0.49, 0.57, 1.0],
         );
 
-        let count_label = format!("{} installed", apps.len());
+        let count_label = if pinned_set.is_empty() {
+            format!("{} installed", apps.len())
+        } else {
+            format!("{} installed  ·  {} pinned", apps.len(), pinned_set.len())
+        };
         let (ctex, cw, ch) = self.get_or_build_text(&count_label, 16.0, false);
         self.draw_tex(
             ctex,
@@ -1125,7 +1101,7 @@ impl GpuRenderer {
             cw,
             ch,
             0.0,
-            [0.36, 0.40, 0.49, 1.0],
+            [0.40, 0.45, 0.54, 1.0],
         );
 
         if apps.is_empty() {
@@ -1164,22 +1140,19 @@ impl GpuRenderer {
             let y = start_y + vis_row as f32 * (card_h + gap_y);
             let focused = focus == FocusZone::Apps(idx);
 
-            self.draw_rect(
-                x,
-                y,
-                card_w,
-                card_h,
-                18.0,
-                0.0,
-                [0.082, 0.098, 0.138, 1.0],
-                [0.0; 4],
-            );
+            // Clean borderless matte card surface
+            let tile_bg = if focused {
+                [0.135, 0.145, 0.185, 1.0]
+            } else {
+                [0.088, 0.094, 0.118, 1.0]
+            };
+            self.draw_rect(x, y, card_w, card_h, 18.0, 0.0, tile_bg, [0.0; 4]);
 
             if let Some(Some(tex)) = self.app_textures.get(idx) {
                 let tint = if focused {
                     [1.0, 1.0, 1.0, 1.0]
                 } else {
-                    [0.86, 0.87, 0.90, 1.0]
+                    [0.88, 0.89, 0.92, 1.0]
                 };
                 if app.is_wide_banner {
                     self.draw_tex(*tex, x, y, card_w, card_h, 18.0, tint);
@@ -1197,56 +1170,91 @@ impl GpuRenderer {
                 }
             }
 
-            if !focused {
+            // Subtle Rust-orange pin indicator dot in top-right corner of pinned apps
+            if pinned_set.contains(&app.package) {
+                let px = x + card_w - 26.0;
+                let py = y + 14.0;
+                self.draw_rect(px - 3.0, py - 3.0, 18.0, 18.0, 9.0, 0.0, [0.04, 0.05, 0.07, 0.82], [0.0; 4]);
                 self.draw_rect(
-                    x,
-                    y,
-                    card_w,
-                    card_h,
-                    18.0,
-                    1.5,
+                    px,
+                    py,
+                    12.0,
+                    12.0,
+                    6.0,
+                    0.0,
+                    [0.97, 0.36, 0.08, 1.0],
                     [0.0; 4],
-                    [0.165, 0.188, 0.251, 0.85],
                 );
             }
 
             let label = truncate_label(&app.label, 26);
             let label_col = if focused {
-                [0.97, 0.98, 0.99, 1.0]
+                [0.98, 0.99, 1.0, 1.0]
             } else {
-                [0.53, 0.57, 0.65, 1.0]
+                [0.54, 0.58, 0.66, 1.0]
             };
             self.draw_text(&label, x + 6.0, y + card_h + 12.0, 22.0, focused, label_col);
+        }
+
+        // Subtle right-edge scroll indicator when >2 rows (>8 apps) exist
+        let total_rows = apps.len().div_ceil(APP_COLS);
+        if total_rows > 2 {
+            let track_x = WIDTH - 48.0;
+            let track_y = start_y + 8.0;
+            let track_h = 2.0 * card_h + gap_y - 16.0;
+            self.draw_rect(
+                track_x,
+                track_y,
+                6.0,
+                track_h,
+                3.0,
+                0.0,
+                [0.14, 0.16, 0.21, 1.0],
+                [0.0; 4],
+            );
+            let thumb_h = (track_h * (2.0 / total_rows as f32)).max(64.0);
+            let max_scroll = (total_rows - 2) as f32;
+            let frac = (start_row as f32 / max_scroll).clamp(0.0, 1.0);
+            let thumb_y = track_y + frac * (track_h - thumb_h);
+            self.draw_rect(
+                track_x,
+                thumb_y,
+                6.0,
+                thumb_h,
+                3.0,
+                0.0,
+                [0.86, 0.89, 0.96, 0.85],
+                [0.0; 4],
+            );
         }
     }
 
     fn draw_modal(&mut self, modal: &ModalMenu) {
-        // Dimmed backdrop
-        self.draw_rect(0.0, 0.0, WIDTH, HEIGHT, 0.0, 0.0, [0.02, 0.025, 0.04, 0.72], [0.0; 4]);
+        // Harmonized borderless tvOS action sheet (matches Ferris Store!)
+        self.draw_rect(0.0, 0.0, WIDTH, HEIGHT, 0.0, 0.0, [0.02, 0.025, 0.035, 0.80], [0.0; 4]);
 
-        let row_h = 64.0;
-        let row_gap = 12.0;
+        let row_h = 60.0;
+        let row_gap = 10.0;
         let mw = 580.0;
-        let mh = 152.0 + modal.options.len() as f32 * (row_h + row_gap) + 28.0;
+        let mh = 152.0 + modal.options.len() as f32 * (row_h + row_gap) + 22.0;
         let mx = (WIDTH - mw) * 0.5;
         let my = (HEIGHT - mh) * 0.5;
 
-        // Modal surface
         self.draw_rect(
             mx,
             my,
             mw,
             mh,
             24.0,
-            1.8,
-            [0.075, 0.088, 0.125, 0.98],
-            [0.24, 0.28, 0.38, 1.0],
+            0.0,
+            [0.095, 0.105, 0.135, 0.98],
+            [0.0; 4],
         );
 
         let title = truncate_label(&modal.title, 28);
-        self.draw_text(&title, mx + 36.0, my + 32.0, 28.0, true, [0.97, 0.98, 1.0, 1.0]);
+        self.draw_text(&title, mx + 36.0, my + 32.0, 28.0, true, [0.98, 0.99, 1.0, 1.0]);
         let sub = truncate_label(&modal.subtitle, 44);
-        self.draw_text(&sub, mx + 36.0, my + 70.0, 17.0, false, [0.50, 0.55, 0.65, 1.0]);
+        self.draw_text(&sub, mx + 36.0, my + 70.0, 17.5, false, [0.52, 0.57, 0.66, 1.0]);
 
         self.draw_rect(
             mx + 36.0,
@@ -1255,57 +1263,27 @@ impl GpuRenderer {
             1.0,
             0.0,
             0.0,
-            [0.18, 0.21, 0.29, 1.0],
+            [0.17, 0.19, 0.25, 1.0],
             [0.0; 4],
         );
 
         let opt_x = mx + 36.0;
         let opt_w = mw - 72.0;
-        let mut oy = my + 132.0;
+        let mut oy = my + 130.0;
 
         for (idx, (label, action)) in modal.options.iter().enumerate() {
             let sel = idx == modal.selected;
             let destructive = matches!(action, ModalAction::UninstallApp { .. });
-            if sel {
-                let (fill, stroke, bar_col) = if destructive {
-                    (
-                        [0.32, 0.10, 0.12, 1.0],
-                        [0.95, 0.35, 0.35, 1.0],
-                        [0.95, 0.32, 0.32, 1.0],
-                    )
-                } else {
-                    (
-                        [0.14, 0.17, 0.24, 1.0],
-                        [0.97, 0.98, 1.0, 1.0],
-                        [247.0 / 255.0, 76.0 / 255.0, 0.0, 1.0],
-                    )
-                };
-                self.draw_rect(opt_x, oy, opt_w, row_h, 14.0, 2.6, fill, stroke);
-                self.draw_rect(
-                    opt_x + 14.0,
-                    oy + 18.0,
-                    5.0,
-                    28.0,
-                    2.5,
-                    0.0,
-                    bar_col,
-                    [0.0; 4],
-                );
-            } else {
-                let (fill, stroke) = if destructive {
-                    ([0.15, 0.09, 0.11, 0.95], [0.32, 0.15, 0.18, 1.0])
-                } else {
-                    ([0.095, 0.11, 0.155, 0.95], [0.16, 0.19, 0.26, 1.0])
-                };
-                self.draw_rect(opt_x, oy, opt_w, row_h, 14.0, 1.2, fill, stroke);
-            }
-
-            let col = match (sel, destructive) {
-                (true, _) => [0.99, 0.99, 1.0, 1.0],
-                (false, true) => [0.95, 0.48, 0.48, 1.0],
-                (false, false) => [0.72, 0.77, 0.85, 1.0],
+            let (fill, col) = match (sel, destructive) {
+                (true, true) => ([0.88, 0.24, 0.24, 1.0], [1.0, 1.0, 1.0, 1.0]),
+                (true, false) => ([0.97, 0.98, 1.0, 1.0], [0.05, 0.06, 0.08, 1.0]),
+                (false, true) => ([0.18, 0.10, 0.12, 1.0], [0.95, 0.45, 0.45, 1.0]),
+                (false, false) => ([0.14, 0.155, 0.195, 1.0], [0.85, 0.88, 0.94, 1.0]),
             };
-            self.draw_text(label, opt_x + 32.0, oy + 19.0, 22.0, sel, col);
+            self.draw_rect(opt_x, oy, opt_w, row_h, 14.0, 0.0, fill, [0.0; 4]);
+            let (lt, lw, lh) = self.get_or_build_text(label, 21.0, sel);
+            let _ = lw;
+            self.draw_tex(lt, opt_x + 26.0, oy + (row_h - lh) * 0.5, lw, lh, 0.0, col);
             oy += row_h + row_gap;
         }
     }

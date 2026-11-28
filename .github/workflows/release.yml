@@ -36,6 +36,20 @@ jobs:
           sdkmanager "platforms;android-30" "build-tools;34.0.0" "ndk;27.2.12479018"
           echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
 
+      - name: Restore persistent release signing keystore (if configured)
+        env:
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          SIGNING_KEYSTORE_PASS: ${{ secrets.SIGNING_KEYSTORE_PASS }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+        run: |
+          if [ -n "$SIGNING_KEYSTORE_BASE64" ]; then
+            mkdir -p build
+            printf '%s' "$SIGNING_KEYSTORE_BASE64" | base64 -d > build/release-ferristv.jks
+            echo "KEYSTORE_PATH=$PWD/build/release-ferristv.jks" >> "$GITHUB_ENV"
+            echo "KEYSTORE_PASS=${SIGNING_KEYSTORE_PASS:-ferristv123}" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=${SIGNING_KEY_ALIAS:-ferristv}" >> "$GITHUB_ENV"
+          fi
+
       - name: Build APKs (FerrisTV OS + Ferris Store, universal/armv7/arm64)
         run: |
           chmod +x scripts/build-apk.sh
