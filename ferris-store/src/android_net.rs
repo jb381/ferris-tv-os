@@ -1,3 +1,4 @@
+use crate::catalog::RgbaIcon;
 use crate::gles::log_info;
 use android_activity::AndroidApp;
 use jni::objects::{GlobalRef, JByteArray, JObject, JObjectArray, JString, JValue};
@@ -408,6 +409,173 @@ pub fn http_get_string(vm_raw: usize, url: &str) -> Result<String, String> {
     let _ = env.call_method(&conn, "disconnect", "()V", &[]);
     let _ = env.exception_clear();
     String::from_utf8(out).map_err(|e| e.to_string())
+}
+
+pub fn http_get_bytes(vm_raw: usize, url: &str) -> Result<Vec<u8>, String> {
+    let vm = unsafe { JavaVM::from_raw(vm_raw as *mut jni::sys::JavaVM).map_err(|e| e.to_string())? };
+    let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
+    let (conn, code, _) = open_http_connection(&mut env, url, "image/*,*/*")?;
+    if code != 200 {
+        let _ = env.call_method(&conn, "disconnect", "()V", &[]);
+        return Err(format!("HTTP {}", code));
+    }
+
+    let stream = env
+        .call_method(&conn, "getInputStream", "()Ljava/io/InputStream;", &[])
+        .and_then(|v| v.l())
+        .map_err(|e| {
+            let _ = env.exception_clear();
+            format!("Stream error: {}", e)
+        })?;
+
+    let jbuf = env.new_byte_array(16384).map_err(|e| e.to_string())?;
+    let mut tmp = vec![0i8; 16384];
+    let mut out = Vec::with_capacity(32768);
+
+    loop {
+        let n = env
+            .call_method(&stream, "read", "([B)I", &[JValue::Object(&jbuf)])
+            .and_then(|v| v.i())
+            .map_err(|e| {
+                let _ = env.exception_clear();
+                format!("Read error: {}", e)
+            })?;
+        if n <= 0 {
+            break;
+        }
+        let count = n as usize;
+        env.get_byte_array_region(&jbuf, 0, &mut tmp[..count])
+            .map_err(|e| e.to_string())?;
+        for &b in &tmp[..count] {
+            out.push(b as u8);
+        }
+        if out.len() > 2 * 1024 * 1024 {
+            break;
+        }
+    }
+
+    let _ = env.call_method(&stream, "close", "()V", &[]);
+    let _ = env.call_method(&conn, "disconnect", "()V", &[]);
+    let _ = env.exception_clear();
+    Ok(out)
+}
+
+/// Decodes any PNG, JPEG, or WebP byte buffer into a crisp 128x128 RGBA icon
+/// using Android's built-in `BitmapFactory` (zero extra image crates!).
+pub fn decode_icon_bytes_via_android(vm_raw: usize, bytes: &[u8]) -> Option<RgbaIcon> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let vm = unsafe { JavaVM::from_raw(vm_raw as *mut jni::sys::JavaVM).ok()? };
+    let mut env = vm.attach_current_thread().ok()?;
+
+    let res = (|| -> Option<RgbaIcon> {
+        let jarr = env.new_byte_array(bytes.len() as i32).ok()?;
+        let signed: Vec<i8> = bytes.iter().map(|&b| b as i8).collect();
+        env.set_byte_array_region(&jarr, 0, &signed).ok()?;
+
+        let bf_cls = env.find_class("android/graphics/BitmapFactory").ok()?;
+        let raw_bmp = env
+            .call_static_method(
+                bf_cls,
+                "decodeByteArray",
+                "([BII)Landroid/graphics/Bitmap;",
+                &[
+                    JValue::Object(&jarr),
+                    JValue::Int(0),
+                    JValue::Int(bytes.len() as i32),
+                ],
+            )
+            .ok()?
+            .l()
+            .ok()?;
+        if raw_bmp.is_null() {
+            return None;
+        }
+
+        let target = 128i32;
+        let bmp_cls = env.find_class("android/graphics/Bitmap").ok()?;
+        let scaled = env
+            .call_static_method(
+                bmp_cls,
+                "createScaledBitmap",
+                "(Landroid/graphics/Bitmap;IIZ)Landroid/graphics/Bitmap;",
+                &[
+                    JValue::Object(&raw_bmp),
+                    JValue::Int(target),
+                    JValue::Int(target),
+                    JValue::Bool(1),
+                ],
+            )
+            .ok()?
+            .l()
+            .ok()?;
+        if scaled.is_null() {
+            let _ = env.call_method(&raw_bmp, "recycle", "()V", &[]);
+            return None;
+        }
+
+        // Guarantee ARGB_8888 format before copyPixelsToBuffer
+        let cfg_cls = env.find_class("android/graphics/Bitmap$Config").ok()?;
+        let argb = env
+            .get_static_field(cfg_cls, "ARGB_8888", "Landroid/graphics/Bitmap$Config;")
+            .ok()?
+            .l()
+            .ok()?;
+        let final_bmp = env
+            .call_method(
+                &scaled,
+                "copy",
+                "(Landroid/graphics/Bitmap$Config;Z)Landroid/graphics/Bitmap;",
+                &[JValue::Object(&argb), JValue::Bool(0)],
+            )
+            .ok()?
+            .l()
+            .ok()?;
+
+        let byte_len = (target * target * 4) as usize;
+        let mut pixels = vec![0u8; byte_len];
+        let copy_ok = if !final_bmp.is_null() {
+            let bb = unsafe { env.new_direct_byte_buffer(pixels.as_mut_ptr(), byte_len).ok()? };
+            env.call_method(
+                &final_bmp,
+                "copyPixelsToBuffer",
+                "(Ljava/nio/Buffer;)V",
+                &[JValue::Object(&bb)],
+            )
+            .is_ok()
+        } else {
+            false
+        };
+
+        if !final_bmp.is_null() {
+            let _ = env.call_method(&final_bmp, "recycle", "()V", &[]);
+        }
+        let _ = env.call_method(&scaled, "recycle", "()V", &[]);
+        let _ = env.call_method(&raw_bmp, "recycle", "()V", &[]);
+
+        if !copy_ok {
+            return None;
+        }
+
+        for px in pixels.chunks_exact_mut(4) {
+            let a = px[3] as u16;
+            if a > 0 && a < 255 {
+                px[0] = ((px[0] as u16 * 255) / a).min(255) as u8;
+                px[1] = ((px[1] as u16 * 255) / a).min(255) as u8;
+                px[2] = ((px[2] as u16 * 255) / a).min(255) as u8;
+            }
+        }
+
+        Some(RgbaIcon {
+            width: target as u32,
+            height: target as u32,
+            data: pixels,
+        })
+    })();
+
+    let _ = env.exception_clear();
+    res
 }
 
 pub fn http_download_to_file<F>(

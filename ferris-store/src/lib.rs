@@ -6,13 +6,13 @@ mod store_ui;
 use android_activity::input::{InputEvent, KeyAction, Keycode};
 use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
 use android_net::{
-    check_and_forward_installer_intent, clear_window_background, get_app_dirs,
-    get_installed_version, get_primary_abi, http_download_to_file, http_get_string,
-    install_apk_via_session, make_activity_global_ref,
+    check_and_forward_installer_intent, clear_window_background, decode_icon_bytes_via_android,
+    get_app_dirs, get_installed_version, get_primary_abi, http_download_to_file, http_get_bytes,
+    http_get_string, install_apk_via_session, make_activity_global_ref,
 };
 use catalog::{
-    default_catalog, load_custom_repos, pick_best_apk, save_custom_repos, CatalogEntry,
-    ReleaseAsset,
+    default_catalog, load_custom_repos, make_custom_entry, pick_best_apk, save_custom_repos,
+    CatalogEntry, ReleaseAsset, RgbaIcon,
 };
 use gles::{log_info, EGLNativeWindowType};
 use std::path::PathBuf;
@@ -30,17 +30,8 @@ struct SharedWorker {
     status: String,
     progress: Option<DownloadProgress>,
     release_updates: Vec<(String, ReleaseAsset)>,
+    icon_updates: Vec<(String, RgbaIcon)>,
     dirty: bool,
-}
-
-fn local_clock() -> (String, i32) {
-    unsafe {
-        let mut now: libc::time_t = 0;
-        libc::time(&mut now);
-        let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&now, &mut tm);
-        (format!("{:02}:{:02}", tm.tm_hour, tm.tm_min), tm.tm_min)
-    }
 }
 
 struct FocusGlide {
@@ -91,6 +82,58 @@ fn refresh_installed_versions(app: &AndroidApp, catalog: &mut [CatalogEntry]) {
     }
 }
 
+fn sanitize_filename(repo: &str) -> String {
+    repo.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect()
+}
+
+fn spawn_fetch_icons(
+    app: &AndroidApp,
+    catalog: &[CatalogEntry],
+    icon_cache_dir: PathBuf,
+    shared: Arc<Mutex<SharedWorker>>,
+) {
+    let Some((vm_raw, _gref)) = make_activity_global_ref(app) else {
+        return;
+    };
+    let jobs: Vec<(String, String)> = catalog
+        .iter()
+        .filter_map(|e| e.icon_url.as_ref().map(|u| (e.repo.clone(), u.clone())))
+        .collect();
+    if jobs.is_empty() {
+        return;
+    }
+
+    std::thread::spawn(move || {
+        let _ = std::fs::create_dir_all(&icon_cache_dir);
+        for (repo, url) in jobs {
+            let cache_file = icon_cache_dir.join(format!("{}.img", sanitize_filename(&repo)));
+            let bytes = if let Ok(b) = std::fs::read(&cache_file) {
+                if !b.is_empty() {
+                    Ok(b)
+                } else {
+                    http_get_bytes(vm_raw, &url)
+                }
+            } else {
+                let res = http_get_bytes(vm_raw, &url);
+                if let Ok(ref b) = res {
+                    let _ = std::fs::write(&cache_file, b);
+                }
+                res
+            };
+
+            if let Ok(raw) = bytes {
+                if let Some(icon) = decode_icon_bytes_via_android(vm_raw, &raw) {
+                    let mut st = shared.lock().unwrap();
+                    st.icon_updates.push((repo, icon));
+                    st.dirty = true;
+                }
+            }
+        }
+    });
+}
+
 fn spawn_check_updates(
     app: &AndroidApp,
     catalog: &[CatalogEntry],
@@ -118,11 +161,6 @@ fn spawn_check_updates(
     std::thread::spawn(move || {
         let mut found = 0usize;
         for (repo, hint) in jobs {
-            {
-                let mut st = shared.lock().unwrap();
-                st.status = format!("Checking github.com/{}...", repo);
-                st.dirty = true;
-            }
             let api_url = format!("https://api.github.com/repos/{}/releases/latest", repo);
             if let Ok(json) = http_get_string(vm_raw, &api_url) {
                 if let Some(asset) = pick_best_apk(&json, &abi, hint.as_deref()) {
@@ -135,7 +173,7 @@ fn spawn_check_updates(
         }
         let mut st = shared.lock().unwrap();
         st.busy = false;
-        st.status = format!("Checked GitHub Releases ({} APKs ready for {})", found, abi);
+        st.status = format!("{} GitHub releases ready for {}", found, abi);
         st.dirty = true;
     });
 }
@@ -156,10 +194,10 @@ fn spawn_install_repo(
             return;
         }
         st.busy = true;
-        st.status = format!("Fetching latest release for {}...", entry.repo);
+        st.status = format!("Fetching latest release for {}...", entry.name);
         st.progress = Some(DownloadProgress {
             repo: entry.repo.clone(),
-            stage: "Querying GitHub Releases API...".into(),
+            stage: "Querying GitHub Releases...".into(),
             fraction: 0.05,
         });
         st.dirty = true;
@@ -167,9 +205,11 @@ fn spawn_install_repo(
 
     std::thread::spawn(move || {
         let res: Result<String, String> = (|| {
-            let asset = if let (Some(url), Some(name), Some(tag)) =
-                (entry.apk_url.clone(), entry.apk_name.clone(), entry.latest_tag.clone())
-            {
+            let asset = if let (Some(url), Some(name), Some(tag)) = (
+                entry.apk_url.clone(),
+                entry.apk_name.clone(),
+                entry.latest_tag.clone(),
+            ) {
                 ReleaseAsset {
                     tag,
                     name,
@@ -207,7 +247,7 @@ fn spawn_install_repo(
                     };
                     let stage = if tot > 0 {
                         format!(
-                            "Downloading {} ({:.1} / {:.1} MB · {}%)",
+                            "Downloading {} · {:.1}/{:.1} MB ({}%)",
                             asset.tag,
                             dl as f64 / (1024.0 * 1024.0),
                             tot as f64 / (1024.0 * 1024.0),
@@ -231,15 +271,15 @@ fn spawn_install_repo(
                 let mut st = shared.lock().unwrap();
                 st.progress = Some(DownloadProgress {
                     repo: entry.repo.clone(),
-                    stage: "Opening Android PackageInstaller...".into(),
+                    stage: "Opening installer...".into(),
                     fraction: 0.99,
                 });
-                st.status = format!("Staging {} via PackageInstaller...", asset.name);
+                st.status = format!("Staging {}...", asset.name);
                 st.dirty = true;
             }
 
             install_apk_via_session(vm_raw, &act_ref, &dest)?;
-            Ok(format!("Install prompt opened for {} ({})", entry.name, asset.tag))
+            Ok(format!("Ready to install {} ({})", entry.name, asset.tag))
         })();
 
         let mut st = shared.lock().unwrap();
@@ -261,7 +301,6 @@ fn spawn_install_repo(
 
 #[no_mangle]
 fn android_main(app: AndroidApp) {
-    // Zero-Java PackageInstaller trampoline: exits in ~5ms if invoked as install callback!
     if check_and_forward_installer_intent(&app) {
         return;
     }
@@ -274,6 +313,7 @@ fn android_main(app: AndroidApp) {
     let cache_path = cache_dir
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/data/local/tmp"));
+    let icon_cache_dir = cache_path.join("icons");
 
     let mut catalog = default_catalog();
     if let Some(ref p) = custom_path {
@@ -283,13 +323,15 @@ fn android_main(app: AndroidApp) {
 
     let shared = Arc::new(Mutex::new(SharedWorker {
         busy: false,
-        status: format!("Ready · Detected TV ABI: {} · Press OK to install from GitHub", abi),
+        status: format!("Checking GitHub Releases for {}...", abi),
         progress: None,
         release_updates: Vec::new(),
+        icon_updates: Vec::new(),
         dirty: true,
     }));
 
-    // Auto-check latest GitHub releases on startup in background
+    // Fetch real app icons & latest GitHub releases in parallel on startup!
+    spawn_fetch_icons(&app, &catalog, icon_cache_dir.clone(), shared.clone());
     spawn_check_updates(&app, &catalog, abi.clone(), shared.clone());
 
     let mut gpu: Option<StoreRenderer> = None;
@@ -302,7 +344,6 @@ fn android_main(app: AndroidApp) {
     let mut bg_cleared = false;
     let mut needs_redraw = true;
     let mut should_quit = false;
-    let mut last_min: i32 = -1;
 
     while !should_quit {
         let worker_busy = shared.lock().unwrap().busy;
@@ -310,7 +351,7 @@ fn android_main(app: AndroidApp) {
         let timeout = if animating {
             Duration::from_millis(16)
         } else {
-            Duration::from_millis(250)
+            Duration::from_millis(200)
         };
 
         app.poll_events(Some(timeout), |event| match event {
@@ -360,7 +401,6 @@ fn android_main(app: AndroidApp) {
                                     if key.action() == KeyAction::Down {
                                         let code = key.key_code();
 
-                                        // Handle on-TV Add Repo keyboard modal
                                         if let Some(ref mut m) = add_modal {
                                             match code {
                                                 Keycode::DpadLeft => {
@@ -371,7 +411,9 @@ fn android_main(app: AndroidApp) {
                                                 }
                                                 Keycode::DpadRight => {
                                                     let row = KB_ROWS[m.row];
-                                                    if m.col + 1 < row.len() && !row[m.col + 1].is_empty() {
+                                                    if m.col + 1 < row.len()
+                                                        && !row[m.col + 1].is_empty()
+                                                    {
                                                         m.col += 1;
                                                         needs_redraw = true;
                                                     }
@@ -379,7 +421,9 @@ fn android_main(app: AndroidApp) {
                                                 Keycode::DpadUp => {
                                                     if m.row > 0 {
                                                         m.row -= 1;
-                                                        while m.col > 0 && KB_ROWS[m.row][m.col].is_empty() {
+                                                        while m.col > 0
+                                                            && KB_ROWS[m.row][m.col].is_empty()
+                                                        {
                                                             m.col -= 1;
                                                         }
                                                         needs_redraw = true;
@@ -388,7 +432,9 @@ fn android_main(app: AndroidApp) {
                                                 Keycode::DpadDown => {
                                                     if m.row + 1 < KB_ROWS.len() {
                                                         m.row += 1;
-                                                        while m.col > 0 && KB_ROWS[m.row][m.col].is_empty() {
+                                                        while m.col > 0
+                                                            && KB_ROWS[m.row][m.col].is_empty()
+                                                        {
                                                             m.col -= 1;
                                                         }
                                                         needs_redraw = true;
@@ -415,29 +461,22 @@ fn android_main(app: AndroidApp) {
                                                         "ADD" => {
                                                             let repo = m.input.trim().to_string();
                                                             if repo.contains('/') && repo.len() >= 3 {
-                                                                let name = repo
-                                                                    .split('/')
-                                                                    .nth(1)
-                                                                    .unwrap_or(&repo)
-                                                                    .to_string();
-                                                                catalog.push(CatalogEntry {
-                                                                    name,
-                                                                    repo: repo.clone(),
-                                                                    description: "Custom GitHub Releases repository".into(),
-                                                                    package: None,
-                                                                    asset_hint: None,
-                                                                    accent: [96.0 / 255.0, 165.0 / 255.0, 250.0 / 255.0],
-                                                                    installed_version: None,
-                                                                    latest_tag: None,
-                                                                    apk_name: None,
-                                                                    apk_url: None,
-                                                                    apk_size: 0,
-                                                                    custom: true,
-                                                                });
+                                                                catalog.push(make_custom_entry(repo));
                                                                 if let Some(ref p) = custom_path {
                                                                     save_custom_repos(p, &catalog);
                                                                 }
-                                                                spawn_check_updates(&app, &catalog, abi.clone(), shared.clone());
+                                                                spawn_fetch_icons(
+                                                                    &app,
+                                                                    &catalog,
+                                                                    icon_cache_dir.clone(),
+                                                                    shared.clone(),
+                                                                );
+                                                                spawn_check_updates(
+                                                                    &app,
+                                                                    &catalog,
+                                                                    abi.clone(),
+                                                                    shared.clone(),
+                                                                );
                                                             }
                                                             add_modal = None;
                                                         }
@@ -467,17 +506,24 @@ fn android_main(app: AndroidApp) {
                                             let old_focus = focus;
                                             match code {
                                                 Keycode::DpadLeft => match focus {
-                                                    FocusZone::TopBar(1) => focus = FocusZone::TopBar(0),
-                                                    FocusZone::Catalog(i) if i % CATALOG_COLS > 0 => {
+                                                    FocusZone::TopBar(1) => {
+                                                        focus = FocusZone::TopBar(0);
+                                                    }
+                                                    FocusZone::Catalog(i)
+                                                        if i % CATALOG_COLS > 0 =>
+                                                    {
                                                         focus = FocusZone::Catalog(i - 1);
                                                     }
                                                     _ => {}
                                                 },
                                                 Keycode::DpadRight => match focus {
-                                                    FocusZone::TopBar(0) => focus = FocusZone::TopBar(1),
+                                                    FocusZone::TopBar(0) => {
+                                                        focus = FocusZone::TopBar(1);
+                                                    }
                                                     FocusZone::Catalog(i)
                                                         if i + 1 < catalog.len()
-                                                            && (i % CATALOG_COLS) + 1 < CATALOG_COLS =>
+                                                            && (i % CATALOG_COLS) + 1
+                                                                < CATALOG_COLS =>
                                                     {
                                                         focus = FocusZone::Catalog(i + 1);
                                                     }
@@ -485,16 +531,20 @@ fn android_main(app: AndroidApp) {
                                                 },
                                                 Keycode::DpadDown => match focus {
                                                     FocusZone::TopBar(i) if !catalog.is_empty() => {
-                                                        focus = FocusZone::Catalog(i.min(catalog.len() - 1));
+                                                        focus = FocusZone::Catalog(
+                                                            i.min(catalog.len() - 1),
+                                                        );
                                                     }
                                                     FocusZone::Catalog(i) => {
                                                         let next = i + CATALOG_COLS;
                                                         if next < catalog.len() {
                                                             focus = FocusZone::Catalog(next);
                                                         } else if (i / CATALOG_COLS)
-                                                            < (catalog.len().saturating_sub(1) / CATALOG_COLS)
+                                                            < (catalog.len().saturating_sub(1)
+                                                                / CATALOG_COLS)
                                                         {
-                                                            focus = FocusZone::Catalog(catalog.len() - 1);
+                                                            focus =
+                                                                FocusZone::Catalog(catalog.len() - 1);
                                                         }
                                                     }
                                                     _ => {}
@@ -504,7 +554,8 @@ fn android_main(app: AndroidApp) {
                                                         focus = FocusZone::TopBar(i.min(1));
                                                     }
                                                     FocusZone::Catalog(i) => {
-                                                        focus = FocusZone::Catalog(i - CATALOG_COLS);
+                                                        focus =
+                                                            FocusZone::Catalog(i - CATALOG_COLS);
                                                     }
                                                     _ => {}
                                                 },
@@ -520,6 +571,10 @@ fn android_main(app: AndroidApp) {
                                                         needs_redraw = true;
                                                     }
                                                     FocusZone::TopBar(1) => {
+                                                        refresh_installed_versions(
+                                                            &app,
+                                                            &mut catalog,
+                                                        );
                                                         spawn_check_updates(
                                                             &app,
                                                             &catalog,
@@ -529,7 +584,9 @@ fn android_main(app: AndroidApp) {
                                                         needs_redraw = true;
                                                     }
                                                     FocusZone::Catalog(i) => {
-                                                        if let Some(entry) = catalog.get(i).cloned() {
+                                                        if let Some(entry) =
+                                                            catalog.get(i).map(|e| e.clone_meta())
+                                                        {
                                                             spawn_install_repo(
                                                                 &app,
                                                                 entry,
@@ -574,8 +631,7 @@ fn android_main(app: AndroidApp) {
             _ => {}
         });
 
-        // Drain background worker updates
-        let (status_msg, progress_opt) = {
+        let (status_msg, progress_opt, new_icons) = {
             let mut st = shared.lock().unwrap();
             if !st.release_updates.is_empty() {
                 for (repo, asset) in st.release_updates.drain(..) {
@@ -587,7 +643,8 @@ fn android_main(app: AndroidApp) {
                     }
                 }
             }
-            if st.dirty {
+            let icons: Vec<(String, RgbaIcon)> = st.icon_updates.drain(..).collect();
+            if !icons.is_empty() || st.dirty {
                 needs_redraw = true;
                 st.dirty = false;
             }
@@ -598,13 +655,14 @@ fn android_main(app: AndroidApp) {
                     stage: p.stage.clone(),
                     fraction: p.fraction,
                 }),
+                icons,
             )
         };
 
-        let (clock_str, cur_min) = local_clock();
-        if cur_min != last_min {
-            last_min = cur_min;
-            needs_redraw = true;
+        if let Some(ref mut g) = gpu {
+            for (repo, icon) in new_icons {
+                g.upload_repo_icon(repo, icon);
+            }
         }
 
         let gliding = glide.is_animating();
@@ -612,7 +670,6 @@ fn android_main(app: AndroidApp) {
             if let Some(ref mut g) = gpu {
                 g.render(
                     &abi,
-                    &clock_str,
                     &catalog,
                     focus,
                     scroll_row,

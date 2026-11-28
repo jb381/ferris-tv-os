@@ -1,4 +1,4 @@
-use crate::catalog::CatalogEntry;
+use crate::catalog::{CatalogEntry, RgbaIcon};
 use crate::gles::*;
 use fontdue::{Font, FontSettings};
 use std::collections::HashMap;
@@ -12,7 +12,7 @@ static FERRIS_PNG_BYTES: &[u8] = include_bytes!("../../assets/ferris.png");
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum FocusZone {
-    TopBar(usize), // 0 = + Add Repo, 1 = Check Updates
+    TopBar(usize), // 0 = + Add Repo, 1 = Refresh
     Catalog(usize),
 }
 
@@ -40,7 +40,7 @@ impl FocusRect {
 pub struct DownloadProgress {
     pub repo: String,
     pub stage: String,
-    pub fraction: f32, // 0.0..=1.0
+    pub fraction: f32,
 }
 
 pub const KB_ROWS: [&[&str]; 4] = [
@@ -59,13 +59,13 @@ pub struct AddRepoModal {
 pub fn focus_rect_for(focus: FocusZone, scroll_row: usize) -> FocusRect {
     match focus {
         FocusZone::TopBar(idx) => {
-            let x = if idx == 0 { 96.0 } else { 376.0 };
+            let x = if idx == 0 { 1348.0 } else { 1612.0 };
             FocusRect {
                 x,
-                y: 164.0,
-                w: 256.0,
-                h: 58.0,
-                radius: 14.0,
+                y: 66.0,
+                w: if idx == 0 { 244.0 } else { 212.0 },
+                h: 48.0,
+                radius: 24.0,
             }
         }
         FocusZone::Catalog(idx) => {
@@ -73,15 +73,15 @@ pub fn focus_rect_for(focus: FocusZone, scroll_row: usize) -> FocusRect {
             let col = idx % CATALOG_COLS;
             let vis_row = row.saturating_sub(scroll_row);
             let gap_x = 28.0;
-            let gap_y = 22.0;
+            let gap_y = 24.0;
             let card_w = (WIDTH - 192.0 - gap_x) * 0.5;
-            let card_h = 152.0;
+            let card_h = 164.0;
             FocusRect {
                 x: 96.0 + col as f32 * (card_w + gap_x),
-                y: 266.0 + vis_row as f32 * (card_h + gap_y),
+                y: 196.0 + vis_row as f32 * (card_h + gap_y),
                 w: card_w,
                 h: card_h,
-                radius: 18.0,
+                radius: 22.0,
             }
         }
     }
@@ -96,6 +96,38 @@ fn load_system_font(paths: &[&str]) -> Option<Font> {
         }
     }
     None
+}
+
+/// Generates a crisp 48x48 anti-aliased white checkmark texture in pure Rust.
+fn build_checkmark_texture() -> GLuint {
+    let s = 48usize;
+    let mut data = vec![0u8; s * s * 4];
+    let seg = |px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32| -> f32 {
+        let pax = px - ax;
+        let pay = py - ay;
+        let bax = bx - ax;
+        let bay = by - ay;
+        let h = ((pax * bax + pay * bay) / (bax * bax + bay * bay)).clamp(0.0, 1.0);
+        let dx = pax - bax * h;
+        let dy = pay - bay * h;
+        (dx * dx + dy * dy).sqrt()
+    };
+    for y in 0..s {
+        for x in 0..s {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+            let d1 = seg(px, py, 12.0, 25.0, 20.5, 33.5);
+            let d2 = seg(px, py, 20.5, 33.5, 36.5, 15.5);
+            let d = d1.min(d2);
+            let a = (1.0 - ((d - 2.6) / 1.4).clamp(0.0, 1.0)) * 255.0;
+            let idx = (y * s + x) * 4;
+            data[idx] = 255;
+            data[idx + 1] = 255;
+            data[idx + 2] = 255;
+            data[idx + 3] = a as u8;
+        }
+    }
+    upload_rgba_texture(s as u32, s as u32, &data)
 }
 
 const VERT_SRC: &str = r#"
@@ -117,12 +149,10 @@ const BG_FRAG_SRC: &str = r#"
 precision mediump float;
 varying vec2 v_px;
 void main() {
-    vec2 d = (v_px - vec2(960.0, 40.0)) / 1050.0;
-    float dist = clamp(length(d), 0.0, 1.0);
-    float glow = (1.0 - dist) * (1.0 - dist);
-    vec3 base = vec3(0.031, 0.035, 0.051);
-    vec3 hi = vec3(0.068, 0.112, 0.185);
-    gl_FragColor = vec4(mix(base, hi, glow * 0.65), 1.0);
+    float t = clamp(v_px.y / 1080.0, 0.0, 1.0);
+    vec3 top = vec3(0.055, 0.060, 0.075);
+    vec3 bot = vec3(0.032, 0.035, 0.044);
+    gl_FragColor = vec4(mix(top, bot, t), 1.0);
 }
 "#;
 
@@ -163,9 +193,21 @@ uniform vec2 u_size;
 uniform float u_radius;
 uniform vec4 u_tint;
 
+float sdRoundBox(vec2 p, vec2 b, float r) {
+    vec2 q = abs(p) - b + vec2(r);
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+
 void main() {
+    float mask = 1.0;
+    if (u_radius > 0.0) {
+        vec2 p = v_px - u_size * 0.5;
+        float d = sdRoundBox(p, u_size * 0.5, u_radius);
+        mask = 1.0 - smoothstep(-0.75, 0.75, d);
+        if (mask <= 0.001) discard;
+    }
     vec4 t = texture2D(u_tex, v_uv);
-    gl_FragColor = vec4(t.rgb * u_tint.rgb, t.a * u_tint.a);
+    gl_FragColor = vec4(t.rgb * u_tint.rgb, t.a * u_tint.a * mask);
 }
 "#;
 
@@ -217,6 +259,8 @@ pub struct StoreRenderer {
     font_reg: Font,
     font_bold: Font,
     ferris_tex: Option<(GLuint, f32, f32)>,
+    check_tex: GLuint,
+    repo_icons: HashMap<String, GLuint>,
     text_cache: HashMap<(bool, u16, String), TextTex>,
 }
 
@@ -370,6 +414,7 @@ impl StoreRenderer {
 
             let ferris_tex = decode_embedded_png(FERRIS_PNG_BYTES)
                 .map(|(w, h, rgba)| (upload_rgba_texture(w, h, &rgba), w as f32, h as f32));
+            let check_tex = build_checkmark_texture();
 
             Some(Self {
                 display,
@@ -405,8 +450,19 @@ impl StoreRenderer {
                 font_reg,
                 font_bold,
                 ferris_tex,
-                text_cache: HashMap::with_capacity(128),
+                check_tex,
+                repo_icons: HashMap::new(),
+                text_cache: HashMap::with_capacity(140),
             })
+        }
+    }
+
+    pub fn upload_repo_icon(&mut self, repo: String, icon: RgbaIcon) {
+        let tex = upload_rgba_texture(icon.width, icon.height, &icon.data);
+        if let Some(old) = self.repo_icons.insert(repo, tex) {
+            unsafe {
+                glDeleteTextures(1, &old);
+            }
         }
     }
 
@@ -448,7 +504,6 @@ impl StoreRenderer {
     pub fn render(
         &mut self,
         abi_label: &str,
-        clock_str: &str,
         catalog: &[CatalogEntry],
         focus: FocusZone,
         scroll_row: usize,
@@ -462,7 +517,7 @@ impl StoreRenderer {
         }
         unsafe {
             glViewport(0, 0, self.surface_w, self.surface_h);
-            glClearColor(0.031, 0.035, 0.051, 1.0);
+            glClearColor(0.032, 0.035, 0.044, 1.0);
             glClear(GL_COLOR_BUFFER_BIT);
             glEnableVertexAttribArray(0);
             glVertexAttribPointer(
@@ -479,99 +534,86 @@ impl StoreRenderer {
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
         }
 
-        // Top header
+        // Clean editorial header (no pill clutter)
         let left_x = 96.0;
-        let top_y = 60.0;
+        let top_y = 66.0;
         let title_x = if let Some((ftex, fw, fh)) = self.ferris_tex {
-            let icon_w = 46.0;
+            let icon_w = 50.0;
             let icon_h = icon_w * (fh / fw);
             self.draw_tex(
                 ftex,
                 left_x,
-                top_y + (40.0 - icon_h) * 0.5,
+                top_y + (48.0 - icon_h) * 0.5,
                 icon_w,
                 icon_h,
+                0.0,
                 [1.0; 4],
             );
-            left_x + icon_w + 14.0
+            left_x + icon_w + 16.0
         } else {
             left_x
         };
 
-        let tw = self.draw_text(
-            "FERRIS STORE",
+        self.draw_text(
+            "Apps",
             title_x,
-            top_y + 6.0,
-            28.0,
+            top_y - 2.0,
+            34.0,
             true,
-            [0.96, 0.97, 0.99, 1.0],
+            [0.98, 0.98, 0.99, 1.0],
         );
 
-        let pill = format!("GITHUB RELEASES  ·  {}", abi_label.to_uppercase());
-        let pill_x = title_x + tw + 24.0;
-        let (ptex, pw, ph) = self.get_or_build_text(&pill, 17.0, false);
-        self.draw_rect(
-            pill_x,
-            top_y + 2.0,
-            pw + 30.0,
-            36.0,
-            18.0,
-            1.2,
-            [0.08, 0.11, 0.17, 0.92],
-            [0.18, 0.25, 0.36, 1.0],
+        let installed_count = catalog.iter().filter(|c| c.installed_version.is_some()).count();
+        let meta = format!(
+            "GitHub Releases  ·  {}  ·  {} installed",
+            abi_label, installed_count
         );
-        self.draw_tex(
-            ptex,
-            pill_x + 15.0,
-            top_y + 2.0 + (36.0 - ph) * 0.5,
-            pw,
-            ph,
-            [0.56, 0.72, 0.92, 1.0],
-        );
+        self.draw_text(&meta, title_x, top_y + 40.0, 17.5, false, [0.50, 0.54, 0.62, 1.0]);
 
-        let (ctex, cw, ch) = self.get_or_build_text(clock_str, 42.0, true);
-        self.draw_tex(ctex, WIDTH - 96.0 - cw, top_y - 2.0, cw, ch, [0.97, 0.98, 1.0, 1.0]);
+        // Right-aligned quiet top action pills (only crisp white when focused)
+        let top_btns = [("+ Add Repo", 1348.0, 244.0), ("Refresh", 1612.0, 212.0)];
+        for (i, (lbl, bx, bw)) in top_btns.iter().enumerate() {
+            let focused = focus == FocusZone::TopBar(i) && add_modal.is_none();
+            let fill = if focused {
+                [0.96, 0.97, 0.99, 1.0]
+            } else {
+                [0.11, 0.12, 0.15, 1.0]
+            };
+            let tcol = if focused {
+                [0.05, 0.06, 0.08, 1.0]
+            } else {
+                [0.78, 0.81, 0.87, 1.0]
+            };
+            self.draw_rect(*bx, 66.0, *bw, 48.0, 24.0, 0.0, fill, [0.0; 4]);
+            let (lt, lw, lh) = self.get_or_build_text(lbl, 20.0, true);
+            self.draw_tex(
+                lt,
+                *bx + (*bw - lw) * 0.5,
+                66.0 + (48.0 - lh) * 0.5,
+                lw,
+                lh,
+                0.0,
+                tcol,
+            );
+        }
 
+        // Hairline divider
         self.draw_rect(
             96.0,
-            128.0,
+            152.0,
             WIDTH - 192.0,
             1.0,
             0.0,
             0.0,
-            [0.13, 0.16, 0.22, 1.0],
+            [0.14, 0.16, 0.20, 1.0],
             [0.0; 4],
         );
 
-        // Top action buttons
-        let buttons = [("+ Add GitHub Repo", 96.0), ("Check Updates", 376.0)];
-        for (i, (label, bx)) in buttons.iter().enumerate() {
-            let focused = focus == FocusZone::TopBar(i) && add_modal.is_none();
-            let bg = if focused {
-                [0.12, 0.16, 0.24, 1.0]
-            } else {
-                [0.07, 0.085, 0.125, 0.95]
-            };
-            self.draw_rect(*bx, 164.0, 256.0, 58.0, 14.0, 1.5, bg, [0.16, 0.20, 0.29, 1.0]);
-            let (lt, lw, lh) = self.get_or_build_text(label, 21.0, focused);
-            let col = if focused {
-                [0.98, 0.99, 1.0, 1.0]
-            } else {
-                [0.74, 0.80, 0.88, 1.0]
-            };
-            self.draw_tex(lt, *bx + (256.0 - lw) * 0.5, 164.0 + (58.0 - lh) * 0.5, lw, lh, col);
-        }
-
-        // Catalog count right-aligned on button row
-        let cnt = format!("{} repositories", catalog.len());
-        let (nt, nw, nh) = self.get_or_build_text(&cnt, 18.0, false);
-        self.draw_tex(nt, WIDTH - 96.0 - nw, 182.0, nw, nh, [0.46, 0.52, 0.62, 1.0]);
-
-        // 2-column catalog grid (4 visible rows max)
+        // 2-column spacious tvOS-style App Store cards (4 visible rows)
         let gap_x = 28.0;
-        let gap_y = 22.0;
+        let gap_y = 24.0;
         let card_w = (WIDTH - 192.0 - gap_x) * 0.5;
-        let card_h = 152.0;
+        let card_h = 164.0;
 
         for (idx, item) in catalog.iter().enumerate() {
             let row = idx / CATALOG_COLS;
@@ -581,148 +623,275 @@ impl StoreRenderer {
             }
             let vis_row = row - scroll_row;
             let x = 96.0 + col as f32 * (card_w + gap_x);
-            let y = 266.0 + vis_row as f32 * (card_h + gap_y);
+            let y = 196.0 + vis_row as f32 * (card_h + gap_y);
             let focused = focus == FocusZone::Catalog(idx) && add_modal.is_none();
+            let is_installed = item.installed_version.is_some();
+            let is_up_to_date = item.is_up_to_date();
 
-            let bg = if focused {
-                [0.105, 0.128, 0.185, 1.0]
-            } else {
-                [0.068, 0.080, 0.118, 0.96]
+            // Clean borderless elevated card surface (subtle emerald tint for installed apps!)
+            let card_bg = match (focused, is_installed) {
+                (true, true) => [0.10, 0.17, 0.14, 1.0],
+                (true, false) => [0.135, 0.145, 0.185, 1.0],
+                (false, true) => [0.078, 0.125, 0.105, 1.0],
+                (false, false) => [0.088, 0.094, 0.118, 1.0],
             };
-            self.draw_rect(
-                x,
-                y,
-                card_w,
-                card_h,
-                18.0,
-                1.5,
-                bg,
-                [0.145, 0.175, 0.245, 1.0],
-            );
+            self.draw_rect(x, y, card_w, card_h, 22.0, 0.0, card_bg, [0.0; 4]);
 
-            // Left accent stripe
-            let [ar, ag, ab] = item.accent;
-            self.draw_rect(x + 18.0, y + 24.0, 6.0, card_h - 48.0, 3.0, 0.0, [ar, ag, ab, 0.95], [0.0; 4]);
+            // 96x96 rounded app artwork on left
+            let ix = x + 28.0;
+            let iy = y + (card_h - 96.0) * 0.5;
+            self.draw_rect(ix, iy, 96.0, 96.0, 22.0, 0.0, [0.13, 0.14, 0.18, 1.0], [0.0; 4]);
 
-            // App name + repo
+            if item.use_ferris_icon {
+                if let Some((ftex, fw, fh)) = self.ferris_tex {
+                    let w = 74.0;
+                    let h = w * (fh / fw);
+                    self.draw_tex(
+                        ftex,
+                        ix + (96.0 - w) * 0.5,
+                        iy + (96.0 - h) * 0.5,
+                        w,
+                        h,
+                        0.0,
+                        [1.0; 4],
+                    );
+                }
+            } else if let Some(&tex) = self.repo_icons.get(&item.repo) {
+                self.draw_tex(tex, ix, iy, 96.0, 96.0, 22.0, [1.0; 4]);
+            } else {
+                // Clean letter monogram while icon loads
+                let ch: String = item
+                    .name
+                    .chars()
+                    .next()
+                    .map(|c| c.to_uppercase().to_string())
+                    .unwrap_or_else(|| "?".into());
+                let (mt, mw, mh) = self.get_or_build_text(&ch, 40.0, true);
+                self.draw_tex(
+                    mt,
+                    ix + (96.0 - mw) * 0.5,
+                    iy + (96.0 - mh) * 0.5,
+                    mw,
+                    mh,
+                    0.0,
+                    [0.65, 0.70, 0.80, 1.0],
+                );
+            }
+
+            // Unmistakable solid emerald checkmark badge on corner of installed app icon!
+            if is_installed {
+                let bx = ix + 68.0;
+                let by = iy + 68.0;
+                // Dark cutout ring around badge for separation
+                self.draw_rect(bx - 3.0, by - 3.0, 38.0, 38.0, 19.0, 0.0, card_bg, [0.0; 4]);
+                self.draw_rect(
+                    bx,
+                    by,
+                    32.0,
+                    32.0,
+                    16.0,
+                    0.0,
+                    [0.16, 0.82, 0.52, 1.0],
+                    [0.0; 4],
+                );
+                self.draw_tex(
+                    self.check_tex,
+                    bx + 3.0,
+                    by + 3.0,
+                    26.0,
+                    26.0,
+                    0.0,
+                    [0.02, 0.14, 0.08, 1.0],
+                );
+            }
+
+            // Center text block
+            let tx = ix + 122.0;
             self.draw_text(
-                &truncate(&item.name, 26),
-                x + 42.0,
-                y + 24.0,
+                &truncate(&item.name, 22),
+                tx,
+                y + 30.0,
                 27.0,
                 true,
                 [0.98, 0.99, 1.0, 1.0],
             );
-            self.draw_text(
-                &truncate(&item.repo, 42),
-                x + 42.0,
-                y + 62.0,
-                17.5,
-                false,
-                [0.52, 0.62, 0.78, 1.0],
-            );
 
-            // Active download progress bar OR description
             if let Some(p) = progress.filter(|p| p.repo == item.repo) {
                 self.draw_text(
-                    &truncate(&p.stage, 50),
-                    x + 42.0,
-                    y + 94.0,
-                    17.5,
+                    &truncate(&p.stage, 44),
+                    tx,
+                    y + 72.0,
+                    18.0,
                     false,
-                    [0.97, 0.62, 0.36, 1.0],
+                    [0.98, 0.62, 0.34, 1.0],
                 );
-                let bar_w = card_w - 84.0;
+                let bar_w = card_w - (tx - x) - 32.0;
                 self.draw_rect(
-                    x + 42.0,
-                    y + 124.0,
+                    tx,
+                    y + 110.0,
                     bar_w,
                     8.0,
                     4.0,
                     0.0,
-                    [0.16, 0.20, 0.28, 1.0],
+                    [0.18, 0.21, 0.27, 1.0],
                     [0.0; 4],
                 );
-                let fill_w = (bar_w * p.fraction.clamp(0.05, 1.0)).max(12.0);
+                let fill_w = (bar_w * p.fraction.clamp(0.06, 1.0)).max(14.0);
                 self.draw_rect(
-                    x + 42.0,
-                    y + 124.0,
+                    tx,
+                    y + 110.0,
                     fill_w,
                     8.0,
                     4.0,
                     0.0,
-                    [247.0 / 255.0, 76.0 / 255.0, 0.0, 1.0],
+                    [0.97, 0.35, 0.08, 1.0],
                     [0.0; 4],
                 );
             } else {
                 self.draw_text(
-                    &truncate(&item.description, 56),
-                    x + 42.0,
-                    y + 98.0,
+                    &truncate(&item.description, 46),
+                    tx,
+                    y + 68.0,
                     18.5,
                     false,
-                    [0.58, 0.63, 0.72, 1.0],
+                    [0.64, 0.68, 0.76, 1.0],
                 );
-            }
-
-            // Right-side version / install status pill
-            let (badge_txt, b_fill, b_stroke, b_col) = match (&item.installed_version, &item.latest_tag) {
-                (Some(inst), Some(lat)) => {
-                    let norm_i = inst.trim_start_matches('v');
-                    let norm_l = lat.trim_start_matches('v');
-                    if norm_l.contains(norm_i) || norm_i.contains(norm_l) {
-                        (
-                            format!("INSTALLED {}", inst),
-                            [0.08, 0.22, 0.16, 0.95],
-                            [0.20, 0.72, 0.50, 0.8],
-                            [0.45, 0.92, 0.70, 1.0],
+                let sub = if let Some(ref inst) = item.installed_version {
+                    if !is_up_to_date {
+                        format!(
+                            "Installed v{}  ·  Latest {}",
+                            inst.trim_start_matches('v'),
+                            item.latest_tag.as_deref().unwrap_or("")
                         )
                     } else {
-                        (
-                            format!("UPDATE {}", lat),
-                            [0.28, 0.12, 0.05, 0.95],
-                            [0.97, 0.40, 0.12, 0.9],
-                            [0.99, 0.70, 0.45, 1.0],
-                        )
+                        format!("{}  ·  v{}", item.repo, inst.trim_start_matches('v'))
+                    }
+                } else if item.apk_size > 0 {
+                    format!(
+                        "{}  ·  {:.1} MB",
+                        item.repo,
+                        item.apk_size as f64 / (1024.0 * 1024.0)
+                    )
+                } else {
+                    item.repo.clone()
+                };
+                self.draw_text(&truncate(&sub, 48), tx, y + 106.0, 16.0, false, [0.44, 0.49, 0.58, 1.0]);
+
+                // Right-side bold action CTA pill (high contrast!)
+                let btn_w = 152.0;
+                let btn_h = 44.0;
+                let btn_x = x + card_w - btn_w - 26.0;
+                let btn_y = y + (card_h - btn_h) * 0.5 - 10.0;
+
+                if is_installed && is_up_to_date {
+                    // Solid vivid emerald INSTALLED pill — unmistakable from across the room!
+                    self.draw_rect(
+                        btn_x,
+                        btn_y,
+                        btn_w,
+                        btn_h,
+                        22.0,
+                        0.0,
+                        [0.18, 0.83, 0.55, 1.0],
+                        [0.0; 4],
+                    );
+                    let (bt, bw, bh) = self.get_or_build_text("INSTALLED", 16.5, true);
+                    self.draw_tex(
+                        bt,
+                        btn_x + (btn_w - bw) * 0.5,
+                        btn_y + (btn_h - bh) * 0.5,
+                        bw,
+                        bh,
+                        0.0,
+                        [0.02, 0.14, 0.08, 1.0],
+                    );
+                    let ver = format!(
+                        "v{}",
+                        item.installed_version
+                            .as_deref()
+                            .unwrap_or("")
+                            .trim_start_matches('v')
+                    );
+                    let (vt, vw, vh) = self.get_or_build_text(&ver, 15.0, false);
+                    self.draw_tex(
+                        vt,
+                        btn_x + (btn_w - vw) * 0.5,
+                        btn_y + btn_h + 10.0,
+                        vw,
+                        vh,
+                        0.0,
+                        [0.42, 0.80, 0.62, 1.0],
+                    );
+                } else if is_installed {
+                    // Solid Rust-orange UPDATE pill
+                    self.draw_rect(
+                        btn_x,
+                        btn_y,
+                        btn_w,
+                        btn_h,
+                        22.0,
+                        0.0,
+                        [0.95, 0.36, 0.08, 1.0],
+                        [0.0; 4],
+                    );
+                    let (bt, bw, bh) = self.get_or_build_text("UPDATE", 17.5, true);
+                    self.draw_tex(
+                        bt,
+                        btn_x + (btn_w - bw) * 0.5,
+                        btn_y + (btn_h - bh) * 0.5,
+                        bw,
+                        bh,
+                        0.0,
+                        [1.0, 1.0, 1.0, 1.0],
+                    );
+                    if let Some(ref lat) = item.latest_tag {
+                        let (vt, vw, vh) = self.get_or_build_text(&truncate(lat, 12), 15.0, false);
+                        self.draw_tex(
+                            vt,
+                            btn_x + (btn_w - vw) * 0.5,
+                            btn_y + btn_h + 10.0,
+                            vw,
+                            vh,
+                            0.0,
+                            [0.96, 0.65, 0.45, 1.0],
+                        );
+                    }
+                } else {
+                    // Apple tvOS-style GET button (solid white when focused!)
+                    let (bfill, btext) = if focused {
+                        ([0.98, 0.99, 1.0, 1.0], [0.05, 0.06, 0.08, 1.0])
+                    } else {
+                        ([0.16, 0.18, 0.23, 1.0], [0.85, 0.88, 0.94, 1.0])
+                    };
+                    self.draw_rect(btn_x, btn_y, btn_w, btn_h, 22.0, 0.0, bfill, [0.0; 4]);
+                    let (bt, bw, bh) = self.get_or_build_text("GET", 18.0, true);
+                    self.draw_tex(
+                        bt,
+                        btn_x + (btn_w - bw) * 0.5,
+                        btn_y + (btn_h - bh) * 0.5,
+                        bw,
+                        bh,
+                        0.0,
+                        btext,
+                    );
+                    if let Some(ref lat) = item.latest_tag {
+                        let (vt, vw, vh) = self.get_or_build_text(&truncate(lat, 12), 15.0, false);
+                        self.draw_tex(
+                            vt,
+                            btn_x + (btn_w - vw) * 0.5,
+                            btn_y + btn_h + 10.0,
+                            vw,
+                            vh,
+                            0.0,
+                            [0.46, 0.51, 0.60, 1.0],
+                        );
                     }
                 }
-                (Some(inst), None) => (
-                    format!("INSTALLED {}", inst),
-                    [0.08, 0.22, 0.16, 0.95],
-                    [0.20, 0.72, 0.50, 0.8],
-                    [0.45, 0.92, 0.70, 1.0],
-                ),
-                (None, Some(lat)) => {
-                    let mb = if item.apk_size > 0 {
-                        format!("{} · {:.1} MB", lat, item.apk_size as f64 / (1024.0 * 1024.0))
-                    } else {
-                        format!("INSTALL {}", lat)
-                    };
-                    (
-                        mb,
-                        [0.09, 0.18, 0.28, 0.95],
-                        [0.25, 0.62, 0.95, 0.8],
-                        [0.65, 0.86, 1.0, 1.0],
-                    )
-                }
-                (None, None) => (
-                    "INSTALL".into(),
-                    [0.10, 0.15, 0.24, 0.95],
-                    [0.28, 0.44, 0.68, 0.8],
-                    [0.72, 0.84, 0.98, 1.0],
-                ),
-            };
-
-            let (bt, bw, bh) = self.get_or_build_text(&badge_txt, 16.5, true);
-            let pill_w = bw + 26.0;
-            let pill_x = x + card_w - pill_w - 22.0;
-            let pill_y = y + 24.0;
-            self.draw_rect(pill_x, pill_y, pill_w, 34.0, 17.0, 1.3, b_fill, b_stroke);
-            self.draw_tex(bt, pill_x + 13.0, pill_y + (34.0 - bh) * 0.5, bw, bh, b_col);
+            }
         }
 
-        // Gliding 60 FPS focus ring
-        if add_modal.is_none() {
+        // Gliding 60 FPS focus ring ONLY on catalog cards (top buttons already invert to solid white!)
+        if add_modal.is_none() && matches!(focus, FocusZone::Catalog(_)) {
             self.draw_rect(
                 glide_rect.x - 6.0,
                 glide_rect.y - 6.0,
@@ -730,7 +899,7 @@ impl StoreRenderer {
                 glide_rect.h + 12.0,
                 glide_rect.radius + 4.0,
                 0.0,
-                [1.0, 1.0, 1.0, 0.10],
+                [1.0, 1.0, 1.0, 0.09],
                 [0.0; 4],
             );
             self.draw_rect(
@@ -745,7 +914,7 @@ impl StoreRenderer {
             );
         }
 
-        // Footer
+        // Clean minimal footer
         self.draw_rect(
             96.0,
             976.0,
@@ -753,20 +922,20 @@ impl StoreRenderer {
             1.0,
             0.0,
             0.0,
-            [0.12, 0.14, 0.20, 1.0],
+            [0.13, 0.15, 0.19, 1.0],
             [0.0; 4],
         );
         self.draw_text(
             &truncate(status_msg, 82),
             96.0,
             998.0,
-            19.0,
+            18.5,
             false,
-            [0.62, 0.68, 0.78, 1.0],
+            [0.56, 0.61, 0.70, 1.0],
         );
-        let hint = "D-PAD Navigate   ·   OK Download & Install   ·   BACK Exit";
-        let (ht, hw, hh) = self.get_or_build_text(hint, 18.0, false);
-        self.draw_tex(ht, WIDTH - 96.0 - hw, 999.0, hw, hh, [0.38, 0.43, 0.52, 1.0]);
+        let hint = "D-PAD Navigate   ·   OK Install / Update   ·   BACK Exit";
+        let (ht, hw, hh) = self.get_or_build_text(hint, 17.5, false);
+        self.draw_tex(ht, WIDTH - 96.0 - hw, 999.0, hw, hh, 0.0, [0.38, 0.42, 0.50, 1.0]);
 
         if let Some(m) = add_modal {
             self.draw_add_modal(m);
@@ -778,7 +947,7 @@ impl StoreRenderer {
     }
 
     fn draw_add_modal(&mut self, modal: &AddRepoModal) {
-        self.draw_rect(0.0, 0.0, WIDTH, HEIGHT, 0.0, 0.0, [0.02, 0.025, 0.04, 0.78], [0.0; 4]);
+        self.draw_rect(0.0, 0.0, WIDTH, HEIGHT, 0.0, 0.0, [0.02, 0.025, 0.035, 0.80], [0.0; 4]);
         let mw = 1040.0;
         let mh = 510.0;
         let mx = (WIDTH - mw) * 0.5;
@@ -789,9 +958,9 @@ impl StoreRenderer {
             mw,
             mh,
             24.0,
-            1.8,
-            [0.075, 0.09, 0.13, 0.98],
-            [0.26, 0.32, 0.44, 1.0],
+            1.5,
+            [0.085, 0.095, 0.125, 0.98],
+            [0.22, 0.26, 0.34, 1.0],
         );
         self.draw_text(
             "Add GitHub Repository",
@@ -799,7 +968,7 @@ impl StoreRenderer {
             my + 32.0,
             28.0,
             true,
-            [0.97, 0.98, 1.0, 1.0],
+            [0.98, 0.98, 1.0, 1.0],
         );
         self.draw_text(
             "Enter owner/repo (example: videolan/vlc-android)",
@@ -807,24 +976,22 @@ impl StoreRenderer {
             my + 70.0,
             18.0,
             false,
-            [0.52, 0.58, 0.68, 1.0],
+            [0.54, 0.59, 0.68, 1.0],
         );
 
-        // Input box
         self.draw_rect(
             mx + 40.0,
             my + 112.0,
             mw - 80.0,
             62.0,
             14.0,
-            1.6,
-            [0.045, 0.055, 0.082, 1.0],
-            [0.24, 0.36, 0.54, 1.0],
+            1.5,
+            [0.045, 0.052, 0.072, 1.0],
+            [0.24, 0.30, 0.42, 1.0],
         );
         let disp = format!("github.com/{}_", modal.input);
-        self.draw_text(&disp, mx + 60.0, my + 129.0, 24.0, true, [0.95, 0.97, 1.0, 1.0]);
+        self.draw_text(&disp, mx + 60.0, my + 129.0, 24.0, true, [0.96, 0.97, 1.0, 1.0]);
 
-        // On-TV QWERTY D-pad keyboard
         let key_w = 72.0;
         let key_h = 62.0;
         let gap = 8.0;
@@ -845,14 +1012,14 @@ impl StoreRenderer {
                 };
                 let adj_x = if label == "CANCEL" { x + key_w + gap } else { x };
                 let sel = modal.row == r && modal.col == c;
-                let (fill, stroke) = if sel {
-                    ([0.16, 0.22, 0.34, 1.0], [0.98, 0.99, 1.0, 1.0])
+                let (fill, text_col) = if sel {
+                    ([0.97, 0.98, 1.0, 1.0], [0.05, 0.06, 0.08, 1.0])
                 } else if label == "ADD" {
-                    ([0.28, 0.12, 0.05, 1.0], [0.95, 0.40, 0.12, 0.9])
+                    ([0.90, 0.34, 0.08, 1.0], [1.0, 1.0, 1.0, 1.0])
                 } else {
-                    ([0.10, 0.12, 0.17, 1.0], [0.18, 0.22, 0.30, 1.0])
+                    ([0.13, 0.145, 0.185, 1.0], [0.90, 0.92, 0.96, 1.0])
                 };
-                self.draw_rect(adj_x, y, w, key_h, 10.0, if sel { 2.6 } else { 1.2 }, fill, stroke);
+                self.draw_rect(adj_x, y, w, key_h, 10.0, 0.0, fill, [0.0; 4]);
                 let (kt, kw, kh) = self.get_or_build_text(label, 21.0, sel || label.len() > 1);
                 self.draw_tex(
                     kt,
@@ -860,7 +1027,8 @@ impl StoreRenderer {
                     y + (key_h - kh) * 0.5,
                     kw,
                     kh,
-                    [0.96, 0.97, 1.0, 1.0],
+                    0.0,
+                    text_col,
                 );
             }
         }
@@ -896,7 +1064,7 @@ impl StoreRenderer {
         }
     }
 
-    fn draw_tex(&self, tex: GLuint, x: f32, y: f32, w: f32, h: f32, tint: [f32; 4]) {
+    fn draw_tex(&self, tex: GLuint, x: f32, y: f32, w: f32, h: f32, radius: f32, tint: [f32; 4]) {
         unsafe {
             glUseProgram(self.tex_prog.prog);
             glActiveTexture(GL_TEXTURE0);
@@ -905,7 +1073,7 @@ impl StoreRenderer {
             glUniform4f(self.tex_prog.u_rect, x, y, w, h);
             glUniform2f(self.tex_prog.u_screen, WIDTH, HEIGHT);
             glUniform2f(self.tex_prog.u_size, w, h);
-            glUniform1f(self.tex_prog.u_radius, 0.0);
+            glUniform1f(self.tex_prog.u_radius, radius);
             glUniform4f(self.tex_prog.u_tint, tint[0], tint[1], tint[2], tint[3]);
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
         }
@@ -916,7 +1084,7 @@ impl StoreRenderer {
         if let Some(entry) = self.text_cache.get(&key) {
             return (entry.tex, entry.w, entry.h);
         }
-        if self.text_cache.len() > 220 {
+        if self.text_cache.len() > 240 {
             let old: Vec<GLuint> = self.text_cache.values().map(|v| v.tex).collect();
             self.text_cache.clear();
             unsafe {
@@ -1000,7 +1168,7 @@ impl StoreRenderer {
             return 0.0;
         }
         let (tex, w, h) = self.get_or_build_text(text, size, bold);
-        self.draw_tex(tex, x, y_top, w, h, color);
+        self.draw_tex(tex, x, y_top, w, h, 0.0, color);
         w
     }
 }
@@ -1010,6 +1178,10 @@ impl Drop for StoreRenderer {
         unsafe {
             if let Some((t, _, _)) = self.ferris_tex {
                 glDeleteTextures(1, &t);
+            }
+            glDeleteTextures(1, &self.check_tex);
+            for t in self.repo_icons.values() {
+                glDeleteTextures(1, t);
             }
             for v in self.text_cache.values() {
                 glDeleteTextures(1, &v.tex);

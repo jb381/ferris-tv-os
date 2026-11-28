@@ -1,14 +1,20 @@
 use serde_json::Value;
 use std::path::Path;
 
-#[derive(Clone, Debug)]
+pub struct RgbaIcon {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u8>,
+}
+
 pub struct CatalogEntry {
     pub name: String,
     pub repo: String,
     pub description: String,
     pub package: Option<String>,
     pub asset_hint: Option<String>,
-    pub accent: [f32; 3],
+    pub icon_url: Option<String>,
+    pub use_ferris_icon: bool,
     pub installed_version: Option<String>,
     pub latest_tag: Option<String>,
     pub apk_name: Option<String>,
@@ -17,15 +23,51 @@ pub struct CatalogEntry {
     pub custom: bool,
 }
 
+impl CatalogEntry {
+    pub fn clone_meta(&self) -> Self {
+        Self {
+            name: self.name.clone(),
+            repo: self.repo.clone(),
+            description: self.description.clone(),
+            package: self.package.clone(),
+            asset_hint: self.asset_hint.clone(),
+            icon_url: self.icon_url.clone(),
+            use_ferris_icon: self.use_ferris_icon,
+            installed_version: self.installed_version.clone(),
+            latest_tag: self.latest_tag.clone(),
+            apk_name: self.apk_name.clone(),
+            apk_url: self.apk_url.clone(),
+            apk_size: self.apk_size,
+            custom: self.custom,
+        }
+    }
+
+    pub fn is_up_to_date(&self) -> bool {
+        match (&self.installed_version, &self.latest_tag) {
+            (Some(inst), Some(lat)) => {
+                let ni = inst.trim_start_matches('v');
+                let nl = lat.trim_start_matches('v');
+                nl.contains(ni) || ni.contains(nl)
+            }
+            (Some(_), None) => true,
+            _ => false,
+        }
+    }
+}
+
 pub fn default_catalog() -> Vec<CatalogEntry> {
     vec![
         CatalogEntry {
             name: "SmartTube".into(),
             repo: "yuliskov/SmartTube".into(),
-            description: "Ad-free YouTube + SponsorBlock + 4K HDR (no GMS)".into(),
+            description: "Ad-free YouTube with SponsorBlock & 4K HDR".into(),
             package: Some("com.teamsmart.videomanager.tv".into()),
             asset_hint: Some("smarttube_stable".into()),
-            accent: [239.0 / 255.0, 68.0 / 255.0, 68.0 / 255.0],
+            icon_url: Some(
+                "https://raw.githubusercontent.com/yuliskov/SmartTube/master/smarttubetv/src/ststable/res/mipmap-nodpi/app_icon.png"
+                    .into(),
+            ),
+            use_ferris_icon: false,
             installed_version: None,
             latest_tag: None,
             apk_name: None,
@@ -36,10 +78,11 @@ pub fn default_catalog() -> Vec<CatalogEntry> {
         CatalogEntry {
             name: "FerrisTV OS".into(),
             repo: "jb381/ferris-tv-os".into(),
-            description: "Self-update your pure-Rust GLES2 TV shell".into(),
+            description: "Pure-Rust OpenGL ES 2.0 TV home shell".into(),
             package: Some("dev.ferristv.os".into()),
             asset_hint: Some("ferris-tv-os".into()),
-            accent: [247.0 / 255.0, 76.0 / 255.0, 0.0],
+            icon_url: None,
+            use_ferris_icon: true,
             installed_version: None,
             latest_tag: None,
             apk_name: None,
@@ -50,10 +93,11 @@ pub fn default_catalog() -> Vec<CatalogEntry> {
         CatalogEntry {
             name: "Jellyfin TV".into(),
             repo: "jellyfin/jellyfin-androidtv".into(),
-            description: "Open-source self-hosted movies, TV & music".into(),
+            description: "Self-hosted movies, shows & live TV".into(),
             package: Some("org.jellyfin.androidtv".into()),
             asset_hint: Some("release".into()),
-            accent: [168.0 / 255.0, 85.0 / 255.0, 247.0 / 255.0],
+            icon_url: Some("https://github.com/jellyfin.png?size=200".into()),
+            use_ferris_icon: false,
             installed_version: None,
             latest_tag: None,
             apk_name: None,
@@ -64,10 +108,14 @@ pub fn default_catalog() -> Vec<CatalogEntry> {
         CatalogEntry {
             name: "Moonlight".into(),
             repo: "moonlight-stream/moonlight-android".into(),
-            description: "Low-latency Sunshine / GameStream PC streaming".into(),
+            description: "Low-latency Sunshine & PC game streaming".into(),
             package: Some("com.limelight".into()),
             asset_hint: Some("nonroot".into()),
-            accent: [56.0 / 255.0, 189.0 / 255.0, 248.0 / 255.0],
+            icon_url: Some(
+                "https://raw.githubusercontent.com/moonlight-stream/moonlight-android/master/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png"
+                    .into(),
+            ),
+            use_ferris_icon: false,
             installed_version: None,
             latest_tag: None,
             apk_name: None,
@@ -78,10 +126,11 @@ pub fn default_catalog() -> Vec<CatalogEntry> {
         CatalogEntry {
             name: "Nova Video Player".into(),
             repo: "nova-video-player/aos-AVP".into(),
-            description: "Open-source local, USB, SMB & NAS video player".into(),
+            description: "Local, USB, SMB & NAS media player".into(),
             package: Some("org.courville.nova".into()),
             asset_hint: Some("release".into()),
-            accent: [52.0 / 255.0, 211.0 / 255.0, 153.0 / 255.0],
+            icon_url: Some("https://github.com/nova-video-player.png?size=200".into()),
+            use_ferris_icon: false,
             installed_version: None,
             latest_tag: None,
             apk_name: None,
@@ -92,10 +141,14 @@ pub fn default_catalog() -> Vec<CatalogEntry> {
         CatalogEntry {
             name: "Aerial Views".into(),
             repo: "theothernt/AerialViews".into(),
-            description: "4K Dolby Vision & HDR Apple TV–style screensaver".into(),
+            description: "4K Dolby Vision & HDR Apple TV screensaver".into(),
             package: Some("com.neilturner.aerialviews".into()),
             asset_hint: None,
-            accent: [251.0 / 255.0, 191.0 / 255.0, 36.0 / 255.0],
+            icon_url: Some(
+                "https://raw.githubusercontent.com/theothernt/AerialViews/master/app/src/main/res/mipmap-xxxhdpi/ic_launcher.webp"
+                    .into(),
+            ),
+            use_ferris_icon: false,
             installed_version: None,
             latest_tag: None,
             apk_name: None,
@@ -106,10 +159,14 @@ pub fn default_catalog() -> Vec<CatalogEntry> {
         CatalogEntry {
             name: "Obtainium".into(),
             repo: "ImranR98/Obtainium".into(),
-            description: "Track & update apps from GitHub, GitLab & F-Droid".into(),
+            description: "Track & update arbitrary GitHub & F-Droid apps".into(),
             package: Some("dev.imranr.obtainium".into()),
             asset_hint: None,
-            accent: [148.0 / 255.0, 163.0 / 255.0, 184.0 / 255.0],
+            icon_url: Some(
+                "https://raw.githubusercontent.com/ImranR98/Obtainium/main/assets/graphics/icon_small.png"
+                    .into(),
+            ),
+            use_ferris_icon: false,
             installed_version: None,
             latest_tag: None,
             apk_name: None,
@@ -118,6 +175,31 @@ pub fn default_catalog() -> Vec<CatalogEntry> {
             custom: false,
         },
     ]
+}
+
+pub fn make_custom_entry(repo: String) -> CatalogEntry {
+    let owner = repo.split('/').next().unwrap_or("");
+    let name = repo.split('/').nth(1).unwrap_or(&repo).to_string();
+    let icon_url = if !owner.is_empty() {
+        Some(format!("https://github.com/{}.png?size=200", owner))
+    } else {
+        None
+    };
+    CatalogEntry {
+        name,
+        repo,
+        description: "Custom GitHub Releases repository".into(),
+        package: None,
+        asset_hint: None,
+        icon_url,
+        use_ferris_icon: false,
+        installed_version: None,
+        latest_tag: None,
+        apk_name: None,
+        apk_url: None,
+        apk_size: 0,
+        custom: true,
+    }
 }
 
 pub fn load_custom_repos(path: &Path) -> Vec<CatalogEntry> {
@@ -130,22 +212,7 @@ pub fn load_custom_repos(path: &Path) -> Vec<CatalogEntry> {
         if trimmed.is_empty() || trimmed.starts_with('#') || !trimmed.contains('/') {
             continue;
         }
-        let repo = trimmed.to_string();
-        let name = repo.split('/').nth(1).unwrap_or(&repo).to_string();
-        out.push(CatalogEntry {
-            name,
-            repo,
-            description: "Custom GitHub Releases repository".into(),
-            package: None,
-            asset_hint: None,
-            accent: [96.0 / 255.0, 165.0 / 255.0, 250.0 / 255.0],
-            installed_version: None,
-            latest_tag: None,
-            apk_name: None,
-            apk_url: None,
-            apk_size: 0,
-            custom: true,
-        });
+        out.push(make_custom_entry(trimmed.to_string()));
     }
     out
 }
@@ -167,7 +234,6 @@ pub struct ReleaseAsset {
     pub size: u64,
 }
 
-/// Parses GitHub `/releases/latest` JSON and selects the best APK for the TV's CPU ABI.
 pub fn pick_best_apk(
     json_str: &str,
     device_abi: &str,
@@ -204,8 +270,6 @@ pub fn pick_best_apk(
                 score += 60;
             }
         }
-
-        // Strongly penalize debug / x86 / rooted builds
         if lower.contains("debug") {
             score -= 80;
         }
@@ -219,7 +283,6 @@ pub fn pick_best_apk(
             score -= 5;
         }
 
-        // Exact ABI matching
         if is_arm64 {
             if lower.contains("arm64-v8a") || lower.contains("arm64") {
                 score += 50;
