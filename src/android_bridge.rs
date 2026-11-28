@@ -591,6 +591,109 @@ pub fn load_apps(app: &AndroidApp, hidden: &HashSet<String>) -> Vec<TvApp> {
     out
 }
 
+/// Fast package-only check (no drawable/bitmap decoding) used on Resume/Focus
+/// to detect whether any app was installed or uninstalled since the last load.
+pub fn list_launcher_packages(app: &AndroidApp, hidden: &HashSet<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    seen.insert("dev.ferristv.os".to_string());
+    seen.insert("dev.rusthome.tv".to_string());
+    seen.insert("com.tcl.initsetup".to_string());
+    for pkg in hidden {
+        seen.insert(pkg.clone());
+    }
+
+    let mut pkgs = Vec::new();
+    let Some((vm, activity)) = get_vm_and_activity(app) else {
+        return pkgs;
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return pkgs;
+    };
+    let Ok(pm) = env
+        .call_method(
+            &activity,
+            "getPackageManager",
+            "()Landroid/content/pm/PackageManager;",
+            &[],
+        )
+        .and_then(|v| v.l())
+    else {
+        let _ = env.exception_clear();
+        return pkgs;
+    };
+
+    for cat in [
+        "android.intent.category.LEANBACK_LAUNCHER",
+        "android.intent.category.LAUNCHER",
+    ] {
+        let Ok(action) = env.new_string("android.intent.action.MAIN") else {
+            continue;
+        };
+        let Ok(intent) = env.new_object(
+            "android/content/Intent",
+            "(Ljava/lang/String;)V",
+            &[JValue::Object(&action)],
+        ) else {
+            let _ = env.exception_clear();
+            continue;
+        };
+        let Ok(jcat) = env.new_string(cat) else {
+            continue;
+        };
+        let _ = env.call_method(
+            &intent,
+            "addCategory",
+            "(Ljava/lang/String;)Landroid/content/Intent;",
+            &[JValue::Object(&jcat)],
+        );
+        let Ok(list) = env
+            .call_method(
+                &pm,
+                "queryIntentActivities",
+                "(Landroid/content/Intent;I)Ljava/util/List;",
+                &[JValue::Object(&intent), JValue::Int(0)],
+            )
+            .and_then(|v| v.l())
+        else {
+            let _ = env.exception_clear();
+            continue;
+        };
+        let Ok(size) = env.call_method(&list, "size", "()I", &[]).and_then(|v| v.i()) else {
+            let _ = env.exception_clear();
+            continue;
+        };
+        for i in 0..size {
+            let pkg = env
+                .call_method(&list, "get", "(I)Ljava/lang/Object;", &[JValue::Int(i)])
+                .ok()
+                .and_then(|v| v.l().ok())
+                .and_then(|item| {
+                    env.get_field(&item, "activityInfo", "Landroid/content/pm/ActivityInfo;")
+                        .ok()
+                        .and_then(|v| v.l().ok())
+                })
+                .and_then(|ai| {
+                    env.get_field(&ai, "packageName", "Ljava/lang/String;")
+                        .ok()
+                        .and_then(|v| v.l().ok())
+                })
+                .and_then(|o| jstring_to_rust(&mut env, o));
+            let _ = env.exception_clear();
+            let Some(package) = pkg else { continue };
+            if cat == "android.intent.category.LAUNCHER"
+                && (package == "com.android.tv.settings" || package == "com.tcl.settings")
+            {
+                continue;
+            }
+            if seen.insert(package.clone()) {
+                pkgs.push(package);
+            }
+        }
+    }
+    pkgs.sort_unstable();
+    pkgs
+}
+
 pub fn launch_component(app: &AndroidApp, package: &str, class_name: &str) -> bool {
     let Some((vm, activity)) = get_vm_and_activity(app) else {
         return false;
@@ -655,6 +758,52 @@ pub fn launch_action(app: &AndroidApp, action_name: &str) -> bool {
             "android/content/Intent",
             "(Ljava/lang/String;)V",
             &[JValue::Object(&action)],
+        )?;
+        env.call_method(
+            &intent,
+            "addFlags",
+            "(I)Landroid/content/Intent;",
+            &[JValue::Int(FLAG_ACTIVITY_NEW_TASK)],
+        )?;
+        env.call_method(
+            &activity,
+            "startActivity",
+            "(Landroid/content/Intent;)V",
+            &[JValue::Object(&intent)],
+        )?;
+        Ok(())
+    })();
+
+    if res.is_err() {
+        let _ = env.exception_clear();
+        return false;
+    }
+    true
+}
+
+pub fn uninstall_package(app: &AndroidApp, package: &str) -> bool {
+    let Some((vm, activity)) = get_vm_and_activity(app) else {
+        return false;
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return false;
+    };
+
+    let res = (|| -> jni::errors::Result<()> {
+        let uri_str = env.new_string(format!("package:{}", package))?;
+        let uri = env
+            .call_static_method(
+                "android/net/Uri",
+                "parse",
+                "(Ljava/lang/String;)Landroid/net/Uri;",
+                &[JValue::Object(&uri_str)],
+            )?
+            .l()?;
+        let action = env.new_string("android.intent.action.DELETE")?;
+        let intent = env.new_object(
+            "android/content/Intent",
+            "(Ljava/lang/String;Landroid/net/Uri;)V",
+            &[JValue::Object(&action), JValue::Object(&uri)],
         )?;
         env.call_method(
             &intent,

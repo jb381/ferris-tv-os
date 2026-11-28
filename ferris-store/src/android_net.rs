@@ -302,7 +302,7 @@ fn open_http_connection<'a>(
         );
 
         let ua_k = env.new_string("User-Agent").unwrap();
-        let ua_v = env.new_string("FerrisStore/0.1 (AndroidTV)").unwrap();
+        let ua_v = env.new_string("FerrisStore/0.7 (AndroidTV)").unwrap();
         let _ = env.call_method(
             &conn,
             "setRequestProperty",
@@ -358,9 +358,13 @@ fn open_http_connection<'a>(
 }
 
 pub fn http_get_string(vm_raw: usize, url: &str) -> Result<String, String> {
+    http_get_text(vm_raw, url, "application/vnd.github+json")
+}
+
+pub fn http_get_text(vm_raw: usize, url: &str, accept: &str) -> Result<String, String> {
     let vm = unsafe { JavaVM::from_raw(vm_raw as *mut jni::sys::JavaVM).map_err(|e| e.to_string())? };
     let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
-    let (conn, code, _) = open_http_connection(&mut env, url, "application/vnd.github+json")?;
+    let (conn, code, _) = open_http_connection(&mut env, url, accept)?;
     if code != 200 {
         let _ = env.call_method(&conn, "disconnect", "()V", &[]);
         return Err(format!("GitHub HTTP {}", code));
@@ -409,6 +413,72 @@ pub fn http_get_string(vm_raw: usize, url: &str) -> Result<String, String> {
     let _ = env.call_method(&conn, "disconnect", "()V", &[]);
     let _ = env.exception_clear();
     String::from_utf8(out).map_err(|e| e.to_string())
+}
+
+/// Resolves a single HTTP 301/302 redirect Location header (used for rate-limit-free
+/// `github.com/<owner>/<repo>/releases/latest` -> `/releases/tag/<TAG>` lookup).
+pub fn http_get_redirect_location(vm_raw: usize, url: &str) -> Result<String, String> {
+    let vm = unsafe { JavaVM::from_raw(vm_raw as *mut jni::sys::JavaVM).map_err(|e| e.to_string())? };
+    let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
+    let jurl = env.new_string(url).map_err(|e| e.to_string())?;
+    let url_obj = env
+        .new_object(
+            "java/net/URL",
+            "(Ljava/lang/String;)V",
+            &[JValue::Object(&jurl)],
+        )
+        .map_err(|e| {
+            let _ = env.exception_clear();
+            format!("URL init error: {}", e)
+        })?;
+    let conn = env
+        .call_method(&url_obj, "openConnection", "()Ljava/net/URLConnection;", &[])
+        .and_then(|v| v.l())
+        .map_err(|e| {
+            let _ = env.exception_clear();
+            format!("Connection error: {}", e)
+        })?;
+    let _ = env.call_method(&conn, "setConnectTimeout", "(I)V", &[JValue::Int(12000)]);
+    let _ = env.call_method(&conn, "setReadTimeout", "(I)V", &[JValue::Int(12000)]);
+    let _ = env.call_method(
+        &conn,
+        "setInstanceFollowRedirects",
+        "(Z)V",
+        &[JValue::Bool(0)],
+    );
+    let ua_k = env.new_string("User-Agent").unwrap();
+    let ua_v = env.new_string("FerrisStore/0.7 (AndroidTV)").unwrap();
+    let _ = env.call_method(
+        &conn,
+        "setRequestProperty",
+        "(Ljava/lang/String;Ljava/lang/String;)V",
+        &[JValue::Object(&ua_k), JValue::Object(&ua_v)],
+    );
+    let code = env
+        .call_method(&conn, "getResponseCode", "()I", &[])
+        .and_then(|v| v.i())
+        .map_err(|e| {
+            let _ = env.exception_clear();
+            format!("Network error: {}", e)
+        })?;
+    let loc_k = env.new_string("Location").unwrap();
+    let loc = env
+        .call_method(
+            &conn,
+            "getHeaderField",
+            "(Ljava/lang/String;)Ljava/lang/String;",
+            &[JValue::Object(&loc_k)],
+        )
+        .ok()
+        .and_then(|v| v.l().ok())
+        .and_then(|o| jstring_to_rust(&mut env, o));
+    let _ = env.call_method(&conn, "disconnect", "()V", &[]);
+    let _ = env.exception_clear();
+    if matches!(code, 301 | 302 | 303 | 307 | 308) {
+        loc.ok_or_else(|| format!("Redirect {} without Location", code))
+    } else {
+        Err(format!("Expected redirect, got HTTP {}", code))
+    }
 }
 
 pub fn http_get_bytes(vm_raw: usize, url: &str) -> Result<Vec<u8>, String> {
@@ -893,4 +963,216 @@ pub fn install_apk_via_session(
     let _ = env.exception_clear();
     let _ = std::fs::remove_file(apk_path);
     Ok(())
+}
+
+/// Reads the Android `packageName` directly out of a downloaded `.apk` archive so
+/// custom GitHub repos automatically gain Installed detection, Open, and Uninstall.
+pub fn inspect_apk_package_name(
+    vm_raw: usize,
+    activity_ref: &GlobalRef,
+    apk_path: &Path,
+) -> Option<String> {
+    let path_str = apk_path.to_str()?;
+    let vm = unsafe { JavaVM::from_raw(vm_raw as *mut jni::sys::JavaVM).ok()? };
+    let mut env = vm.attach_current_thread().ok()?;
+    let activity = activity_ref.as_obj();
+    let res = (|| -> Option<String> {
+        let pm = env
+            .call_method(
+                activity,
+                "getPackageManager",
+                "()Landroid/content/pm/PackageManager;",
+                &[],
+            )
+            .ok()?
+            .l()
+            .ok()?;
+        let jpath = env.new_string(path_str).ok()?;
+        let info = env
+            .call_method(
+                &pm,
+                "getPackageArchiveInfo",
+                "(Ljava/lang/String;I)Landroid/content/pm/PackageInfo;",
+                &[JValue::Object(&jpath), JValue::Int(0)],
+            )
+            .ok()?
+            .l()
+            .ok()?;
+        if info.is_null() {
+            return None;
+        }
+        let pkg = env
+            .get_field(&info, "packageName", "Ljava/lang/String;")
+            .ok()?
+            .l()
+            .ok()?;
+        jstring_to_rust(&mut env, pkg)
+    })();
+    let _ = env.exception_clear();
+    res
+}
+
+/// Launches an installed TV app (prefers Leanback TV intent, falls back to standard Launcher intent).
+pub fn launch_package(app: &AndroidApp, package: &str) -> bool {
+    let Some((vm, activity)) = get_vm_and_activity(app) else {
+        return false;
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return false;
+    };
+    let ok = (|| -> Option<bool> {
+        let pm = env
+            .call_method(
+                &activity,
+                "getPackageManager",
+                "()Landroid/content/pm/PackageManager;",
+                &[],
+            )
+            .ok()?
+            .l()
+            .ok()?;
+        let jpkg = env.new_string(package).ok()?;
+        let mut intent = env
+            .call_method(
+                &pm,
+                "getLeanbackLaunchIntentForPackage",
+                "(Ljava/lang/String;)Landroid/content/Intent;",
+                &[JValue::Object(&jpkg)],
+            )
+            .ok()
+            .and_then(|v| v.l().ok())
+            .filter(|o| !o.is_null());
+        let _ = env.exception_clear();
+        if intent.is_none() {
+            intent = env
+                .call_method(
+                    &pm,
+                    "getLaunchIntentForPackage",
+                    "(Ljava/lang/String;)Landroid/content/Intent;",
+                    &[JValue::Object(&jpkg)],
+                )
+                .ok()
+                .and_then(|v| v.l().ok())
+                .filter(|o| !o.is_null());
+            let _ = env.exception_clear();
+        }
+        let Some(intent) = intent else {
+            return Some(false);
+        };
+        let _ = env.call_method(
+            &intent,
+            "addFlags",
+            "(I)Landroid/content/Intent;",
+            &[JValue::Int(FLAG_ACTIVITY_NEW_TASK)],
+        );
+        env.call_method(
+            &activity,
+            "startActivity",
+            "(Landroid/content/Intent;)V",
+            &[JValue::Object(&intent)],
+        )
+        .ok()?;
+        Some(true)
+    })()
+    .unwrap_or(false);
+    let _ = env.exception_clear();
+    ok
+}
+
+/// Opens Android TV's native 1-click uninstall confirmation dialog (`ACTION_DELETE`).
+pub fn uninstall_package(app: &AndroidApp, package: &str) -> bool {
+    let Some((vm, activity)) = get_vm_and_activity(app) else {
+        return false;
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return false;
+    };
+    let ok = (|| -> Option<bool> {
+        let uri_str = env.new_string(format!("package:{}", package)).ok()?;
+        let uri = env
+            .call_static_method(
+                "android/net/Uri",
+                "parse",
+                "(Ljava/lang/String;)Landroid/net/Uri;",
+                &[JValue::Object(&uri_str)],
+            )
+            .ok()?
+            .l()
+            .ok()?;
+        let action = env.new_string("android.intent.action.DELETE").ok()?;
+        let intent = env
+            .new_object(
+                "android/content/Intent",
+                "(Ljava/lang/String;Landroid/net/Uri;)V",
+                &[JValue::Object(&action), JValue::Object(&uri)],
+            )
+            .ok()?;
+        let _ = env.call_method(
+            &intent,
+            "addFlags",
+            "(I)Landroid/content/Intent;",
+            &[JValue::Int(FLAG_ACTIVITY_NEW_TASK)],
+        );
+        env.call_method(
+            &activity,
+            "startActivity",
+            "(Landroid/content/Intent;)V",
+            &[JValue::Object(&intent)],
+        )
+        .ok()?;
+        Some(true)
+    })()
+    .unwrap_or(false);
+    let _ = env.exception_clear();
+    ok
+}
+
+/// Opens Android TV Settings -> App Info for the package (Force Stop, Cache, Permissions).
+pub fn open_app_info(app: &AndroidApp, package: &str) -> bool {
+    let Some((vm, activity)) = get_vm_and_activity(app) else {
+        return false;
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return false;
+    };
+    let ok = (|| -> Option<bool> {
+        let uri_str = env.new_string(format!("package:{}", package)).ok()?;
+        let uri = env
+            .call_static_method(
+                "android/net/Uri",
+                "parse",
+                "(Ljava/lang/String;)Landroid/net/Uri;",
+                &[JValue::Object(&uri_str)],
+            )
+            .ok()?
+            .l()
+            .ok()?;
+        let action = env
+            .new_string("android.settings.APPLICATION_DETAILS_SETTINGS")
+            .ok()?;
+        let intent = env
+            .new_object(
+                "android/content/Intent",
+                "(Ljava/lang/String;Landroid/net/Uri;)V",
+                &[JValue::Object(&action), JValue::Object(&uri)],
+            )
+            .ok()?;
+        let _ = env.call_method(
+            &intent,
+            "addFlags",
+            "(I)Landroid/content/Intent;",
+            &[JValue::Int(FLAG_ACTIVITY_NEW_TASK)],
+        );
+        env.call_method(
+            &activity,
+            "startActivity",
+            "(Landroid/content/Intent;)V",
+            &[JValue::Object(&intent)],
+        )
+        .ok()?;
+        Some(true)
+    })()
+    .unwrap_or(false);
+    let _ = env.exception_clear();
+    ok
 }

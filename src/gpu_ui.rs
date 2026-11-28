@@ -36,6 +36,7 @@ pub struct QuickItem {
 #[derive(Clone)]
 pub enum ModalAction {
     LaunchApp(usize),
+    UninstallApp { package: String, label: String },
     AppInfo(String),
     HideApp { package: String, label: String },
     UnhideAll,
@@ -1262,20 +1263,24 @@ impl GpuRenderer {
         let opt_w = mw - 72.0;
         let mut oy = my + 132.0;
 
-        for (idx, (label, _)) in modal.options.iter().enumerate() {
+        for (idx, (label, action)) in modal.options.iter().enumerate() {
             let sel = idx == modal.selected;
+            let destructive = matches!(action, ModalAction::UninstallApp { .. });
             if sel {
-                self.draw_rect(
-                    opt_x,
-                    oy,
-                    opt_w,
-                    row_h,
-                    14.0,
-                    2.6,
-                    [0.14, 0.17, 0.24, 1.0],
-                    [0.97, 0.98, 1.0, 1.0],
-                );
-                // Rust-orange indicator pill on left
+                let (fill, stroke, bar_col) = if destructive {
+                    (
+                        [0.32, 0.10, 0.12, 1.0],
+                        [0.95, 0.35, 0.35, 1.0],
+                        [0.95, 0.32, 0.32, 1.0],
+                    )
+                } else {
+                    (
+                        [0.14, 0.17, 0.24, 1.0],
+                        [0.97, 0.98, 1.0, 1.0],
+                        [247.0 / 255.0, 76.0 / 255.0, 0.0, 1.0],
+                    )
+                };
+                self.draw_rect(opt_x, oy, opt_w, row_h, 14.0, 2.6, fill, stroke);
                 self.draw_rect(
                     opt_x + 14.0,
                     oy + 18.0,
@@ -1283,26 +1288,22 @@ impl GpuRenderer {
                     28.0,
                     2.5,
                     0.0,
-                    [247.0 / 255.0, 76.0 / 255.0, 0.0, 1.0],
+                    bar_col,
                     [0.0; 4],
                 );
             } else {
-                self.draw_rect(
-                    opt_x,
-                    oy,
-                    opt_w,
-                    row_h,
-                    14.0,
-                    1.2,
-                    [0.095, 0.11, 0.155, 0.95],
-                    [0.16, 0.19, 0.26, 1.0],
-                );
+                let (fill, stroke) = if destructive {
+                    ([0.15, 0.09, 0.11, 0.95], [0.32, 0.15, 0.18, 1.0])
+                } else {
+                    ([0.095, 0.11, 0.155, 0.95], [0.16, 0.19, 0.26, 1.0])
+                };
+                self.draw_rect(opt_x, oy, opt_w, row_h, 14.0, 1.2, fill, stroke);
             }
 
-            let col = if sel {
-                [0.99, 0.99, 1.0, 1.0]
-            } else {
-                [0.72, 0.77, 0.85, 1.0]
+            let col = match (sel, destructive) {
+                (true, _) => [0.99, 0.99, 1.0, 1.0],
+                (false, true) => [0.95, 0.48, 0.48, 1.0],
+                (false, false) => [0.72, 0.77, 0.85, 1.0],
             };
             self.draw_text(label, opt_x + 32.0, oy + 19.0, 22.0, sel, col);
             oy += row_h + row_gap;

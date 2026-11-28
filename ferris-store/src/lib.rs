@@ -8,28 +8,33 @@ use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
 use android_net::{
     check_and_forward_installer_intent, clear_window_background, decode_icon_bytes_via_android,
     get_app_dirs, get_installed_version, get_primary_abi, http_download_to_file, http_get_bytes,
-    http_get_string, install_apk_via_session, make_activity_global_ref,
+    http_get_redirect_location, http_get_string, http_get_text, inspect_apk_package_name,
+    install_apk_via_session, launch_package, make_activity_global_ref, open_app_info,
+    uninstall_package,
 };
 use catalog::{
-    default_catalog, load_custom_repos, make_custom_entry, pick_best_apk, save_custom_repos,
-    CatalogEntry, ReleaseAsset, RgbaIcon,
+    default_catalog, load_custom_repos, make_custom_entry, pick_best_apk, pick_best_apk_from_html,
+    save_custom_repos, CatalogEntry, ReleaseAsset, RgbaIcon,
 };
 use gles::{log_info, EGLNativeWindowType};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use store_ui::{
-    focus_rect_for, AddRepoModal, DownloadProgress, FocusRect, FocusZone, StoreRenderer,
-    CATALOG_COLS, KB_ROWS,
+    focus_rect_for, AddRepoModal, AppAction, AppActionModal, AppActionOption, DownloadProgress,
+    FocusRect, FocusZone, StoreRenderer, CATALOG_COLS, KB_ROWS,
 };
 
 const GLIDE_DURATION: Duration = Duration::from_millis(120);
 
 struct SharedWorker {
-    busy: bool,
+    checking_updates: bool,
+    installing: bool,
     status: String,
     progress: Option<DownloadProgress>,
     release_updates: Vec<(String, ReleaseAsset)>,
+    learned_packages: Vec<(String, String)>,
     icon_updates: Vec<(String, RgbaIcon)>,
     dirty: bool,
 }
@@ -61,6 +66,11 @@ impl FocusGlide {
         self.to = target;
         self.started_at = Some(Instant::now());
     }
+    fn snap_to(&mut self, target: FocusRect) {
+        self.from = target;
+        self.to = target;
+        self.started_at = None;
+    }
     fn is_animating(&mut self) -> bool {
         if let Some(t0) = self.started_at {
             if t0.elapsed() < GLIDE_DURATION {
@@ -75,63 +85,194 @@ impl FocusGlide {
 
 fn refresh_installed_versions(app: &AndroidApp, catalog: &mut [CatalogEntry]) {
     for entry in catalog.iter_mut() {
-        entry.installed_version = entry
-            .package
-            .as_deref()
-            .and_then(|pkg| get_installed_version(app, pkg));
+        entry.installed_package = None;
+        entry.installed_version = None;
+        for pkg in &entry.packages {
+            if let Some(ver) = get_installed_version(app, pkg) {
+                entry.installed_package = Some(pkg.clone());
+                entry.installed_version = Some(ver);
+                break;
+            }
+        }
     }
 }
 
-fn sanitize_filename(repo: &str) -> String {
-    repo.chars()
+fn sanitize_filename(id: &str) -> String {
+    id.chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect()
 }
 
+fn build_app_action_modal(idx: usize, entry: &CatalogEntry) -> AppActionModal {
+    let mut options = Vec::new();
+    let is_installed = entry.installed_version.is_some();
+    let is_up_to_date = entry.is_up_to_date();
+
+    if let Some(ref pkg) = entry.installed_package {
+        if pkg != "dev.ferristv.store" {
+            options.push(AppActionOption {
+                label: format!("Open {}", entry.name),
+                destructive: false,
+                action: AppAction::Open(pkg.clone()),
+            });
+        }
+    }
+
+    if is_installed {
+        let label = if !is_up_to_date {
+            match &entry.latest_tag {
+                Some(tag) => format!("Update to {}", tag),
+                None => "Check & Update".into(),
+            }
+        } else {
+            match &entry.latest_tag {
+                Some(tag) => format!("Reinstall {}", tag),
+                None => "Reinstall Latest".into(),
+            }
+        };
+        options.push(AppActionOption {
+            label,
+            destructive: false,
+            action: AppAction::Install(idx),
+        });
+    } else {
+        let label = match &entry.latest_tag {
+            Some(tag) => format!("Install {}", tag),
+            None => "Download & Install".into(),
+        };
+        options.push(AppActionOption {
+            label,
+            destructive: false,
+            action: AppAction::Install(idx),
+        });
+    }
+
+    if let Some(ref pkg) = entry.installed_package {
+        if pkg != "dev.ferristv.os" {
+            options.push(AppActionOption {
+                label: format!("Uninstall {}", entry.name),
+                destructive: true,
+                action: AppAction::Uninstall(pkg.clone()),
+            });
+        }
+        options.push(AppActionOption {
+            label: "App Info / Cache / Force Stop".into(),
+            destructive: false,
+            action: AppAction::AppInfo(pkg.clone()),
+        });
+    }
+
+    if entry.custom {
+        options.push(AppActionOption {
+            label: "Remove Repo from Catalog".into(),
+            destructive: true,
+            action: AppAction::RemoveRepo(idx),
+        });
+    }
+
+    let subtitle = match (&entry.installed_package, &entry.installed_version) {
+        (Some(pkg), Some(ver)) => format!("{}  ·  v{}", pkg, ver.trim_start_matches('v')),
+        _ => entry.repo.clone(),
+    };
+
+    AppActionModal {
+        title: entry.name.clone(),
+        subtitle,
+        options,
+        selected: 0,
+    }
+}
+
 fn spawn_fetch_icons(
     app: &AndroidApp,
-    catalog: &[CatalogEntry],
+    jobs: Vec<(String, String)>,
     icon_cache_dir: PathBuf,
     shared: Arc<Mutex<SharedWorker>>,
 ) {
-    let Some((vm_raw, _gref)) = make_activity_global_ref(app) else {
-        return;
-    };
-    let jobs: Vec<(String, String)> = catalog
-        .iter()
-        .filter_map(|e| e.icon_url.as_ref().map(|u| (e.repo.clone(), u.clone())))
-        .collect();
     if jobs.is_empty() {
         return;
     }
+    let Some((vm_raw, _gref)) = make_activity_global_ref(app) else {
+        return;
+    };
 
     std::thread::spawn(move || {
         let _ = std::fs::create_dir_all(&icon_cache_dir);
-        for (repo, url) in jobs {
-            let cache_file = icon_cache_dir.join(format!("{}.img", sanitize_filename(&repo)));
-            let bytes = if let Ok(b) = std::fs::read(&cache_file) {
-                if !b.is_empty() {
-                    Ok(b)
-                } else {
-                    http_get_bytes(vm_raw, &url)
-                }
-            } else {
-                let res = http_get_bytes(vm_raw, &url);
-                if let Ok(ref b) = res {
-                    let _ = std::fs::write(&cache_file, b);
-                }
-                res
-            };
+        for (entry_id, url) in jobs {
+            let cache_file = icon_cache_dir.join(format!("{}.img", sanitize_filename(&entry_id)));
 
-            if let Ok(raw) = bytes {
-                if let Some(icon) = decode_icon_bytes_via_android(vm_raw, &raw) {
-                    let mut st = shared.lock().unwrap();
-                    st.icon_updates.push((repo, icon));
-                    st.dirty = true;
+            // Try cached icon first; if corrupt/undecodable, delete and re-fetch once
+            let mut decoded = None;
+            if let Ok(cached) = std::fs::read(&cache_file) {
+                if !cached.is_empty() {
+                    decoded = decode_icon_bytes_via_android(vm_raw, &cached);
                 }
+                if decoded.is_none() {
+                    let _ = std::fs::remove_file(&cache_file);
+                }
+            }
+
+            if decoded.is_none() {
+                if let Ok(raw) = http_get_bytes(vm_raw, &url) {
+                    if let Some(icon) = decode_icon_bytes_via_android(vm_raw, &raw) {
+                        let _ = std::fs::write(&cache_file, &raw);
+                        decoded = Some(icon);
+                    }
+                }
+            }
+
+            if let Some(icon) = decoded {
+                let mut st = shared.lock().unwrap();
+                st.icon_updates.push((entry_id, icon));
+                st.dirty = true;
             }
         }
     });
+}
+
+enum RepoReleaseData {
+    ApiJson(String),
+    WebHtml { tag: String, html: String },
+}
+
+fn fetch_repo_release_data(vm_raw: usize, repo: &str) -> Result<RepoReleaseData, String> {
+    let api_url = format!("https://api.github.com/repos/{}/releases/latest", repo);
+    match http_get_string(vm_raw, &api_url) {
+        Ok(json) => return Ok(RepoReleaseData::ApiJson(json)),
+        Err(api_err) => {
+            log_info(&format!(
+                "GitHub API {} failed ({}), trying web fallback",
+                repo, api_err
+            ));
+        }
+    }
+
+    // Rate-limit-free fallback: resolve /releases/latest redirect -> /releases/expanded_assets/<tag>
+    let latest_url = format!("https://github.com/{}/releases/latest", repo);
+    let loc = http_get_redirect_location(vm_raw, &latest_url)?;
+    let tag = loc
+        .split("/releases/tag/")
+        .nth(1)
+        .map(|s| s.split(&['?', '#'][..]).next().unwrap_or(s).to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("Could not parse release tag from {}", loc))?;
+    let assets_url = format!(
+        "https://github.com/{}/releases/expanded_assets/{}",
+        repo, tag
+    );
+    let html = http_get_text(vm_raw, &assets_url, "text/html")?;
+    Ok(RepoReleaseData::WebHtml { tag, html })
+}
+
+fn select_asset_from_data(
+    data: &RepoReleaseData,
+    abi: &str,
+    hint: Option<&str>,
+) -> Option<ReleaseAsset> {
+    match data {
+        RepoReleaseData::ApiJson(json) => pick_best_apk(json, abi, hint),
+        RepoReleaseData::WebHtml { tag, html } => pick_best_apk_from_html(tag, html, abi, hint),
+    }
 }
 
 fn spawn_check_updates(
@@ -143,37 +284,51 @@ fn spawn_check_updates(
     let Some((vm_raw, _gref)) = make_activity_global_ref(app) else {
         return;
     };
-    let jobs: Vec<(String, Option<String>)> = catalog
+    let jobs: Vec<(String, String, Option<String>)> = catalog
         .iter()
-        .map(|e| (e.repo.clone(), e.asset_hint.clone()))
+        .map(|e| (e.id.clone(), e.repo.clone(), e.asset_hint.clone()))
         .collect();
 
     {
         let mut st = shared.lock().unwrap();
-        if st.busy {
+        if st.checking_updates {
             return;
         }
-        st.busy = true;
-        st.status = format!("Checking {} GitHub repositories...", jobs.len());
+        st.checking_updates = true;
+        if !st.installing {
+            st.status = format!("Checking {} GitHub repositories...", jobs.len());
+        }
         st.dirty = true;
     }
 
     std::thread::spawn(move || {
+        // Cache release data per repo so FerrisTV OS + Ferris Store share 1 request!
+        let mut repo_cache: HashMap<String, Option<RepoReleaseData>> = HashMap::new();
         let mut found = 0usize;
-        for (repo, hint) in jobs {
-            let api_url = format!("https://api.github.com/repos/{}/releases/latest", repo);
-            if let Ok(json) = http_get_string(vm_raw, &api_url) {
-                if let Some(asset) = pick_best_apk(&json, &abi, hint.as_deref()) {
+        for (entry_id, repo, hint) in jobs {
+            let data_opt = repo_cache
+                .entry(repo.clone())
+                .or_insert_with(|| match fetch_repo_release_data(vm_raw, &repo) {
+                    Ok(d) => Some(d),
+                    Err(e) => {
+                        log_info(&format!("Release fetch failed for {}: {}", repo, e));
+                        None
+                    }
+                });
+            if let Some(ref data) = data_opt {
+                if let Some(asset) = select_asset_from_data(data, &abi, hint.as_deref()) {
                     found += 1;
                     let mut st = shared.lock().unwrap();
-                    st.release_updates.push((repo, asset));
+                    st.release_updates.push((entry_id, asset));
                     st.dirty = true;
                 }
             }
         }
         let mut st = shared.lock().unwrap();
-        st.busy = false;
-        st.status = format!("{} GitHub releases ready for {}", found, abi);
+        st.checking_updates = false;
+        if !st.installing {
+            st.status = format!("{} GitHub releases ready for {}", found, abi);
+        }
         st.dirty = true;
     });
 }
@@ -190,13 +345,15 @@ fn spawn_install_repo(
     };
     {
         let mut st = shared.lock().unwrap();
-        if st.busy {
+        if st.installing {
+            st.status = "Another download is already in progress...".into();
+            st.dirty = true;
             return;
         }
-        st.busy = true;
+        st.installing = true;
         st.status = format!("Fetching latest release for {}...", entry.name);
         st.progress = Some(DownloadProgress {
-            repo: entry.repo.clone(),
+            entry_id: entry.id.clone(),
             stage: "Querying GitHub Releases...".into(),
             fraction: 0.05,
         });
@@ -217,23 +374,19 @@ fn spawn_install_repo(
                     size: entry.apk_size,
                 }
             } else {
-                let api_url = format!(
-                    "https://api.github.com/repos/{}/releases/latest",
-                    entry.repo
-                );
-                let json = http_get_string(vm_raw, &api_url)?;
-                let a = pick_best_apk(&json, &abi, entry.asset_hint.as_deref())
+                let data = fetch_repo_release_data(vm_raw, &entry.repo)?;
+                let a = select_asset_from_data(&data, &abi, entry.asset_hint.as_deref())
                     .ok_or_else(|| format!("No compatible {} APK in latest release", abi))?;
                 {
                     let mut st = shared.lock().unwrap();
-                    st.release_updates.push((entry.repo.clone(), a.clone()));
+                    st.release_updates.push((entry.id.clone(), a.clone()));
                     st.dirty = true;
                 }
                 a
             };
 
             let dest = cache_dir.join("ferris_store_install.apk");
-            let repo_for_cb = entry.repo.clone();
+            let id_for_cb = entry.id.clone();
             let shared_cb = shared.clone();
             let mut last_tick = Instant::now();
 
@@ -258,7 +411,7 @@ fn spawn_install_repo(
                     };
                     let mut st = shared_cb.lock().unwrap();
                     st.progress = Some(DownloadProgress {
-                        repo: repo_for_cb.clone(),
+                        entry_id: id_for_cb.clone(),
                         stage: stage.clone(),
                         fraction: frac,
                     });
@@ -267,10 +420,18 @@ fn spawn_install_repo(
                 }
             })?;
 
+            // Learn exact packageName from the APK archive (works for custom repos & renamed apps!)
+            if let Some(pkg) = inspect_apk_package_name(vm_raw, &act_ref, &dest) {
+                log_info(&format!("APK {} packageName = {}", asset.name, pkg));
+                let mut st = shared.lock().unwrap();
+                st.learned_packages.push((entry.id.clone(), pkg));
+                st.dirty = true;
+            }
+
             {
                 let mut st = shared.lock().unwrap();
                 st.progress = Some(DownloadProgress {
-                    repo: entry.repo.clone(),
+                    entry_id: entry.id.clone(),
                     stage: "Opening installer...".into(),
                     fraction: 0.99,
                 });
@@ -279,11 +440,11 @@ fn spawn_install_repo(
             }
 
             install_apk_via_session(vm_raw, &act_ref, &dest)?;
-            Ok(format!("Ready to install {} ({})", entry.name, asset.tag))
+            Ok(format!("Confirm install for {} ({})", entry.name, asset.tag))
         })();
 
         let mut st = shared.lock().unwrap();
-        st.busy = false;
+        st.installing = false;
         st.progress = None;
         match res {
             Ok(msg) => {
@@ -322,16 +483,22 @@ fn android_main(app: AndroidApp) {
     refresh_installed_versions(&app, &mut catalog);
 
     let shared = Arc::new(Mutex::new(SharedWorker {
-        busy: false,
+        checking_updates: false,
+        installing: false,
         status: format!("Checking GitHub Releases for {}...", abi),
         progress: None,
         release_updates: Vec::new(),
+        learned_packages: Vec::new(),
         icon_updates: Vec::new(),
         dirty: true,
     }));
 
     // Fetch real app icons & latest GitHub releases in parallel on startup!
-    spawn_fetch_icons(&app, &catalog, icon_cache_dir.clone(), shared.clone());
+    let initial_icon_jobs: Vec<(String, String)> = catalog
+        .iter()
+        .filter_map(|e| e.icon_url.as_ref().map(|u| (e.id.clone(), u.clone())))
+        .collect();
+    spawn_fetch_icons(&app, initial_icon_jobs, icon_cache_dir.clone(), shared.clone());
     spawn_check_updates(&app, &catalog, abi.clone(), shared.clone());
 
     let mut gpu: Option<StoreRenderer> = None;
@@ -339,6 +506,7 @@ fn android_main(app: AndroidApp) {
     let mut scroll_row: usize = 0;
     let mut glide = FocusGlide::new(focus_rect_for(focus, scroll_row));
     let mut add_modal: Option<AddRepoModal> = None;
+    let mut action_modal: Option<AppActionModal> = None;
 
     let mut window_ready = false;
     let mut bg_cleared = false;
@@ -346,8 +514,11 @@ fn android_main(app: AndroidApp) {
     let mut should_quit = false;
 
     while !should_quit {
-        let worker_busy = shared.lock().unwrap().busy;
-        let animating = window_ready && (glide.is_animating() || worker_busy);
+        let worker_active = {
+            let st = shared.lock().unwrap();
+            st.checking_updates || st.installing || !st.icon_updates.is_empty()
+        };
+        let animating = window_ready && (glide.is_animating() || worker_active);
         let timeout = if animating {
             Duration::from_millis(16)
         } else {
@@ -401,6 +572,137 @@ fn android_main(app: AndroidApp) {
                                     if key.action() == KeyAction::Down {
                                         let code = key.key_code();
 
+                                        // 1) App Action Modal (Open / Update / Uninstall / App Info / Remove Repo)
+                                        if let Some(ref mut m) = action_modal {
+                                            match code {
+                                                Keycode::DpadUp => {
+                                                    if m.selected > 0 {
+                                                        m.selected -= 1;
+                                                        needs_redraw = true;
+                                                    }
+                                                }
+                                                Keycode::DpadDown => {
+                                                    if m.selected + 1 < m.options.len() {
+                                                        m.selected += 1;
+                                                        needs_redraw = true;
+                                                    }
+                                                }
+                                                Keycode::Back | Keycode::Menu | Keycode::Info => {
+                                                    action_modal = None;
+                                                    needs_redraw = true;
+                                                }
+                                                Keycode::DpadCenter
+                                                | Keycode::Enter
+                                                | Keycode::NumpadEnter => {
+                                                    let chosen = m
+                                                        .options
+                                                        .get(m.selected)
+                                                        .map(|o| o.action.clone());
+                                                    action_modal = None;
+                                                    if let Some(action) = chosen {
+                                                        match action {
+                                                            AppAction::Open(pkg) => {
+                                                                if !launch_package(&app, &pkg) {
+                                                                    let mut st = shared.lock().unwrap();
+                                                                    st.status = format!(
+                                                                        "Could not launch {}",
+                                                                        pkg
+                                                                    );
+                                                                    st.dirty = true;
+                                                                }
+                                                            }
+                                                            AppAction::Install(idx) => {
+                                                                if let Some(entry) = catalog
+                                                                    .get(idx)
+                                                                    .map(|e| e.clone_meta())
+                                                                {
+                                                                    spawn_install_repo(
+                                                                        &app,
+                                                                        entry,
+                                                                        abi.clone(),
+                                                                        cache_path.clone(),
+                                                                        shared.clone(),
+                                                                    );
+                                                                }
+                                                            }
+                                                            AppAction::Uninstall(pkg) => {
+                                                                let ok =
+                                                                    uninstall_package(&app, &pkg);
+                                                                let mut st = shared.lock().unwrap();
+                                                                st.status = if ok {
+                                                                    format!(
+                                                                        "Confirm uninstall for {}",
+                                                                        pkg
+                                                                    )
+                                                                } else {
+                                                                    format!(
+                                                                        "Could not uninstall {}",
+                                                                        pkg
+                                                                    )
+                                                                };
+                                                                st.dirty = true;
+                                                            }
+                                                            AppAction::AppInfo(pkg) => {
+                                                                open_app_info(&app, &pkg);
+                                                            }
+                                                            AppAction::RemoveRepo(idx) => {
+                                                                if idx < catalog.len()
+                                                                    && catalog[idx].custom
+                                                                {
+                                                                    let removed =
+                                                                        catalog.remove(idx);
+                                                                    if let Some(ref p) = custom_path
+                                                                    {
+                                                                        save_custom_repos(
+                                                                            p, &catalog,
+                                                                        );
+                                                                    }
+                                                                    if catalog.is_empty() {
+                                                                        focus = FocusZone::TopBar(0);
+                                                                        scroll_row = 0;
+                                                                    } else if let FocusZone::Catalog(
+                                                                        i,
+                                                                    ) = focus
+                                                                    {
+                                                                        if i >= catalog.len() {
+                                                                            focus =
+                                                                                FocusZone::Catalog(
+                                                                                    catalog.len()
+                                                                                        - 1,
+                                                                                );
+                                                                        }
+                                                                        let row = match focus {
+                                                                            FocusZone::Catalog(
+                                                                                ci,
+                                                                            ) => ci / CATALOG_COLS,
+                                                                            _ => 0,
+                                                                        };
+                                                                        if row < scroll_row {
+                                                                            scroll_row = row;
+                                                                        }
+                                                                    }
+                                                                    glide.snap_to(focus_rect_for(
+                                                                        focus, scroll_row,
+                                                                    ));
+                                                                    let mut st =
+                                                                        shared.lock().unwrap();
+                                                                    st.status = format!(
+                                                                        "Removed {}",
+                                                                        removed.repo
+                                                                    );
+                                                                    st.dirty = true;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    needs_redraw = true;
+                                                }
+                                                _ => return InputStatus::Unhandled,
+                                            }
+                                            return InputStatus::Handled;
+                                        }
+
+                                        // 2) Add Repo QWERTY Modal
                                         if let Some(ref mut m) = add_modal {
                                             match code {
                                                 Keycode::DpadLeft => {
@@ -460,23 +762,50 @@ fn android_main(app: AndroidApp) {
                                                         }
                                                         "ADD" => {
                                                             let repo = m.input.trim().to_string();
-                                                            if repo.contains('/') && repo.len() >= 3 {
-                                                                catalog.push(make_custom_entry(repo));
-                                                                if let Some(ref p) = custom_path {
-                                                                    save_custom_repos(p, &catalog);
+                                                            if repo.contains('/') && repo.len() >= 3
+                                                            {
+                                                                let dup = catalog.iter().any(|e| {
+                                                                    e.custom
+                                                                        && e.repo
+                                                                            .eq_ignore_ascii_case(
+                                                                                &repo,
+                                                                            )
+                                                                });
+                                                                if !dup {
+                                                                    let entry = make_custom_entry(
+                                                                        repo, None,
+                                                                    );
+                                                                    let icon_jobs: Vec<_> = entry
+                                                                        .icon_url
+                                                                        .as_ref()
+                                                                        .map(|u| {
+                                                                            (
+                                                                                entry.id.clone(),
+                                                                                u.clone(),
+                                                                            )
+                                                                        })
+                                                                        .into_iter()
+                                                                        .collect();
+                                                                    catalog.push(entry);
+                                                                    if let Some(ref p) = custom_path
+                                                                    {
+                                                                        save_custom_repos(
+                                                                            p, &catalog,
+                                                                        );
+                                                                    }
+                                                                    spawn_fetch_icons(
+                                                                        &app,
+                                                                        icon_jobs,
+                                                                        icon_cache_dir.clone(),
+                                                                        shared.clone(),
+                                                                    );
+                                                                    spawn_check_updates(
+                                                                        &app,
+                                                                        &catalog,
+                                                                        abi.clone(),
+                                                                        shared.clone(),
+                                                                    );
                                                                 }
-                                                                spawn_fetch_icons(
-                                                                    &app,
-                                                                    &catalog,
-                                                                    icon_cache_dir.clone(),
-                                                                    shared.clone(),
-                                                                );
-                                                                spawn_check_updates(
-                                                                    &app,
-                                                                    &catalog,
-                                                                    abi.clone(),
-                                                                    shared.clone(),
-                                                                );
                                                             }
                                                             add_modal = None;
                                                         }
@@ -493,6 +822,7 @@ fn android_main(app: AndroidApp) {
                                             return InputStatus::Handled;
                                         }
 
+                                        // 3) Main Store D-pad Navigation
                                         if matches!(
                                             code,
                                             Keycode::DpadLeft
@@ -502,6 +832,8 @@ fn android_main(app: AndroidApp) {
                                                 | Keycode::DpadCenter
                                                 | Keycode::Enter
                                                 | Keycode::NumpadEnter
+                                                | Keycode::Menu
+                                                | Keycode::Info
                                         ) {
                                             let old_focus = focus;
                                             match code {
@@ -559,6 +891,17 @@ fn android_main(app: AndroidApp) {
                                                     }
                                                     _ => {}
                                                 },
+                                                Keycode::Menu | Keycode::Info => {
+                                                    if let FocusZone::Catalog(i) = focus {
+                                                        if let Some(entry) = catalog.get(i) {
+                                                            action_modal =
+                                                                Some(build_app_action_modal(
+                                                                    i, entry,
+                                                                ));
+                                                            needs_redraw = true;
+                                                        }
+                                                    }
+                                                }
                                                 Keycode::DpadCenter
                                                 | Keycode::Enter
                                                 | Keycode::NumpadEnter => match focus {
@@ -575,6 +918,26 @@ fn android_main(app: AndroidApp) {
                                                             &app,
                                                             &mut catalog,
                                                         );
+                                                        let missing_icons: Vec<(String, String)> =
+                                                            catalog
+                                                                .iter()
+                                                                .filter(|e| {
+                                                                    !gpu.as_ref()
+                                                                        .map(|g| g.has_icon(&e.id))
+                                                                        .unwrap_or(false)
+                                                                })
+                                                                .filter_map(|e| {
+                                                                    e.icon_url.as_ref().map(|u| {
+                                                                        (e.id.clone(), u.clone())
+                                                                    })
+                                                                })
+                                                                .collect();
+                                                        spawn_fetch_icons(
+                                                            &app,
+                                                            missing_icons,
+                                                            icon_cache_dir.clone(),
+                                                            shared.clone(),
+                                                        );
                                                         spawn_check_updates(
                                                             &app,
                                                             &catalog,
@@ -584,16 +947,23 @@ fn android_main(app: AndroidApp) {
                                                         needs_redraw = true;
                                                     }
                                                     FocusZone::Catalog(i) => {
-                                                        if let Some(entry) =
-                                                            catalog.get(i).map(|e| e.clone_meta())
-                                                        {
-                                                            spawn_install_repo(
-                                                                &app,
-                                                                entry,
-                                                                abi.clone(),
-                                                                cache_path.clone(),
-                                                                shared.clone(),
-                                                            );
+                                                        if let Some(entry) = catalog.get(i) {
+                                                            if entry.installed_version.is_some() {
+                                                                // Installed apps open clean action sheet (Open / Update / Uninstall / App Info)
+                                                                action_modal =
+                                                                    Some(build_app_action_modal(
+                                                                        i, entry,
+                                                                    ));
+                                                            } else {
+                                                                // Uninstalled apps start 1-click download & install!
+                                                                spawn_install_repo(
+                                                                    &app,
+                                                                    entry.clone_meta(),
+                                                                    abi.clone(),
+                                                                    cache_path.clone(),
+                                                                    shared.clone(),
+                                                                );
+                                                            }
                                                             needs_redraw = true;
                                                         }
                                                     }
@@ -631,11 +1001,12 @@ fn android_main(app: AndroidApp) {
             _ => {}
         });
 
+        let can_upload_gpu = window_ready && gpu.is_some();
         let (status_msg, progress_opt, new_icons) = {
             let mut st = shared.lock().unwrap();
             if !st.release_updates.is_empty() {
-                for (repo, asset) in st.release_updates.drain(..) {
-                    if let Some(entry) = catalog.iter_mut().find(|e| e.repo == repo) {
+                for (entry_id, asset) in st.release_updates.drain(..) {
+                    if let Some(entry) = catalog.iter_mut().find(|e| e.id == entry_id) {
                         entry.latest_tag = Some(asset.tag);
                         entry.apk_name = Some(asset.name);
                         entry.apk_url = Some(asset.url);
@@ -643,7 +1014,31 @@ fn android_main(app: AndroidApp) {
                     }
                 }
             }
-            let icons: Vec<(String, RgbaIcon)> = st.icon_updates.drain(..).collect();
+            if !st.learned_packages.is_empty() {
+                let mut custom_changed = false;
+                for (entry_id, pkg) in st.learned_packages.drain(..) {
+                    if let Some(entry) = catalog.iter_mut().find(|e| e.id == entry_id) {
+                        if !entry.packages.iter().any(|p| p == &pkg) {
+                            entry.packages.insert(0, pkg);
+                            if entry.custom {
+                                custom_changed = true;
+                            }
+                        }
+                    }
+                }
+                if custom_changed {
+                    if let Some(ref p) = custom_path {
+                        save_custom_repos(p, &catalog);
+                    }
+                }
+                refresh_installed_versions(&app, &mut catalog);
+            }
+            // CRITICAL: Only drain icons once EGL surface/context is active so icons are never dropped!
+            let icons: Vec<(String, RgbaIcon)> = if can_upload_gpu {
+                st.icon_updates.drain(..).collect()
+            } else {
+                Vec::new()
+            };
             if !icons.is_empty() || st.dirty {
                 needs_redraw = true;
                 st.dirty = false;
@@ -651,7 +1046,7 @@ fn android_main(app: AndroidApp) {
             (
                 st.status.clone(),
                 st.progress.as_ref().map(|p| DownloadProgress {
-                    repo: p.repo.clone(),
+                    entry_id: p.entry_id.clone(),
                     stage: p.stage.clone(),
                     fraction: p.fraction,
                 }),
@@ -659,9 +1054,11 @@ fn android_main(app: AndroidApp) {
             )
         };
 
-        if let Some(ref mut g) = gpu {
-            for (repo, icon) in new_icons {
-                g.upload_repo_icon(repo, icon);
+        if can_upload_gpu {
+            if let Some(ref mut g) = gpu {
+                for (entry_id, icon) in new_icons {
+                    g.upload_repo_icon(entry_id, icon);
+                }
             }
         }
 
@@ -677,6 +1074,7 @@ fn android_main(app: AndroidApp) {
                     progress_opt.as_ref(),
                     &status_msg,
                     add_modal.as_ref(),
+                    action_modal.as_ref(),
                 );
                 if !bg_cleared {
                     clear_window_background(&app);

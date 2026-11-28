@@ -38,9 +38,31 @@ impl FocusRect {
 }
 
 pub struct DownloadProgress {
-    pub repo: String,
+    pub entry_id: String,
     pub stage: String,
     pub fraction: f32,
+}
+
+#[derive(Clone)]
+pub enum AppAction {
+    Open(String),
+    Install(usize),
+    Uninstall(String),
+    AppInfo(String),
+    RemoveRepo(usize),
+}
+
+pub struct AppActionOption {
+    pub label: String,
+    pub destructive: bool,
+    pub action: AppAction,
+}
+
+pub struct AppActionModal {
+    pub title: String,
+    pub subtitle: String,
+    pub options: Vec<AppActionOption>,
+    pub selected: usize,
 }
 
 pub const KB_ROWS: [&[&str]; 4] = [
@@ -457,13 +479,17 @@ impl StoreRenderer {
         }
     }
 
-    pub fn upload_repo_icon(&mut self, repo: String, icon: RgbaIcon) {
+    pub fn upload_repo_icon(&mut self, entry_id: String, icon: RgbaIcon) {
         let tex = upload_rgba_texture(icon.width, icon.height, &icon.data);
-        if let Some(old) = self.repo_icons.insert(repo, tex) {
+        if let Some(old) = self.repo_icons.insert(entry_id, tex) {
             unsafe {
                 glDeleteTextures(1, &old);
             }
         }
+    }
+
+    pub fn has_icon(&self, entry_id: &str) -> bool {
+        self.repo_icons.contains_key(entry_id)
     }
 
     pub fn rebind_window(&mut self, win_ptr: EGLNativeWindowType, win_w: i32, win_h: i32) -> bool {
@@ -511,7 +537,9 @@ impl StoreRenderer {
         progress: Option<&DownloadProgress>,
         status_msg: &str,
         add_modal: Option<&AddRepoModal>,
+        action_modal: Option<&AppActionModal>,
     ) {
+        let modal_open = add_modal.is_some() || action_modal.is_some();
         if self.surface == EGL_NO_SURFACE {
             return;
         }
@@ -573,7 +601,7 @@ impl StoreRenderer {
         // Right-aligned quiet top action pills (only crisp white when focused)
         let top_btns = [("+ Add Repo", 1348.0, 244.0), ("Refresh", 1612.0, 212.0)];
         for (i, (lbl, bx, bw)) in top_btns.iter().enumerate() {
-            let focused = focus == FocusZone::TopBar(i) && add_modal.is_none();
+            let focused = focus == FocusZone::TopBar(i) && !modal_open;
             let fill = if focused {
                 [0.96, 0.97, 0.99, 1.0]
             } else {
@@ -624,7 +652,7 @@ impl StoreRenderer {
             let vis_row = row - scroll_row;
             let x = 96.0 + col as f32 * (card_w + gap_x);
             let y = 196.0 + vis_row as f32 * (card_h + gap_y);
-            let focused = focus == FocusZone::Catalog(idx) && add_modal.is_none();
+            let focused = focus == FocusZone::Catalog(idx) && !modal_open;
             let is_installed = item.installed_version.is_some();
             let is_up_to_date = item.is_up_to_date();
 
@@ -656,7 +684,7 @@ impl StoreRenderer {
                         [1.0; 4],
                     );
                 }
-            } else if let Some(&tex) = self.repo_icons.get(&item.repo) {
+            } else if let Some(&tex) = self.repo_icons.get(&item.id) {
                 self.draw_tex(tex, ix, iy, 96.0, 96.0, 22.0, [1.0; 4]);
             } else {
                 // Clean letter monogram while icon loads
@@ -716,7 +744,7 @@ impl StoreRenderer {
                 [0.98, 0.99, 1.0, 1.0],
             );
 
-            if let Some(p) = progress.filter(|p| p.repo == item.repo) {
+            if let Some(p) = progress.filter(|p| p.entry_id == item.id) {
                 self.draw_text(
                     &truncate(&p.stage, 44),
                     tx,
@@ -891,7 +919,7 @@ impl StoreRenderer {
         }
 
         // Gliding 60 FPS focus ring ONLY on catalog cards (top buttons already invert to solid white!)
-        if add_modal.is_none() && matches!(focus, FocusZone::Catalog(_)) {
+        if !modal_open && matches!(focus, FocusZone::Catalog(_)) {
             self.draw_rect(
                 glide_rect.x - 6.0,
                 glide_rect.y - 6.0,
@@ -926,23 +954,93 @@ impl StoreRenderer {
             [0.0; 4],
         );
         self.draw_text(
-            &truncate(status_msg, 82),
+            &truncate(status_msg, 72),
             96.0,
             998.0,
             18.5,
             false,
             [0.56, 0.61, 0.70, 1.0],
         );
-        let hint = "D-PAD Navigate   ·   OK Install / Update   ·   BACK Exit";
-        let (ht, hw, hh) = self.get_or_build_text(hint, 17.5, false);
+        let hint = "D-PAD Navigate   ·   OK Install / Manage   ·   MENU Options   ·   BACK Exit";
+        let (ht, hw, hh) = self.get_or_build_text(hint, 17.0, false);
         self.draw_tex(ht, WIDTH - 96.0 - hw, 999.0, hw, hh, 0.0, [0.38, 0.42, 0.50, 1.0]);
 
         if let Some(m) = add_modal {
             self.draw_add_modal(m);
+        } else if let Some(m) = action_modal {
+            self.draw_action_modal(m);
         }
 
         unsafe {
             eglSwapBuffers(self.display, self.surface);
+        }
+    }
+
+    fn draw_action_modal(&mut self, modal: &AppActionModal) {
+        self.draw_rect(0.0, 0.0, WIDTH, HEIGHT, 0.0, 0.0, [0.02, 0.025, 0.035, 0.80], [0.0; 4]);
+        let row_h = 62.0;
+        let row_gap = 12.0;
+        let mw = 580.0;
+        let mh = 154.0 + modal.options.len() as f32 * (row_h + row_gap) + 22.0;
+        let mx = (WIDTH - mw) * 0.5;
+        let my = (HEIGHT - mh) * 0.5;
+
+        self.draw_rect(
+            mx,
+            my,
+            mw,
+            mh,
+            24.0,
+            0.0,
+            [0.095, 0.105, 0.135, 0.98],
+            [0.0; 4],
+        );
+
+        self.draw_text(
+            &truncate(&modal.title, 28),
+            mx + 36.0,
+            my + 32.0,
+            28.0,
+            true,
+            [0.98, 0.99, 1.0, 1.0],
+        );
+        self.draw_text(
+            &truncate(&modal.subtitle, 46),
+            mx + 36.0,
+            my + 70.0,
+            17.5,
+            false,
+            [0.52, 0.57, 0.66, 1.0],
+        );
+
+        self.draw_rect(
+            mx + 36.0,
+            my + 110.0,
+            mw - 72.0,
+            1.0,
+            0.0,
+            0.0,
+            [0.17, 0.19, 0.25, 1.0],
+            [0.0; 4],
+        );
+
+        let ox = mx + 36.0;
+        let ow = mw - 72.0;
+        let mut oy = my + 132.0;
+
+        for (idx, opt) in modal.options.iter().enumerate() {
+            let sel = idx == modal.selected;
+            let (fill, text_col) = match (sel, opt.destructive) {
+                (true, true) => ([0.88, 0.24, 0.24, 1.0], [1.0, 1.0, 1.0, 1.0]),
+                (true, false) => ([0.97, 0.98, 1.0, 1.0], [0.05, 0.06, 0.08, 1.0]),
+                (false, true) => ([0.18, 0.10, 0.12, 1.0], [0.95, 0.45, 0.45, 1.0]),
+                (false, false) => ([0.14, 0.155, 0.195, 1.0], [0.85, 0.88, 0.94, 1.0]),
+            };
+            self.draw_rect(ox, oy, ow, row_h, 14.0, 0.0, fill, [0.0; 4]);
+            let (lt, lw, lh) = self.get_or_build_text(&opt.label, 21.0, sel);
+            let _ = lw;
+            self.draw_tex(lt, ox + 26.0, oy + (row_h - lh) * 0.5, lw, lh, 0.0, text_col);
+            oy += row_h + row_gap;
         }
     }
 

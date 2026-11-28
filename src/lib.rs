@@ -6,7 +6,7 @@ use android_activity::input::{InputEvent, KeyAction, Keycode};
 use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
 use android_bridge::{
     clear_window_background, discover_hdmi_inputs, get_files_dir, launch_action, launch_component,
-    launch_hdmi_input, load_apps, open_app_info, TvApp,
+    launch_hdmi_input, list_launcher_packages, load_apps, open_app_info, uninstall_package, TvApp,
 };
 use gles::{log_info, EGLNativeWindowType};
 use gpu_ui::{
@@ -118,7 +118,14 @@ fn build_context_modal(
             if let Some(app) = apps.get(idx) {
                 options.push((format!("Open {}", app.label), ModalAction::LaunchApp(idx)));
                 options.push((
-                    "App Info / Force Stop / Uninstall".to_string(),
+                    format!("Uninstall {}", app.label),
+                    ModalAction::UninstallApp {
+                        package: app.package.clone(),
+                        label: app.label.clone(),
+                    },
+                ));
+                options.push((
+                    "App Info / Force Stop".to_string(),
                     ModalAction::AppInfo(app.package.clone()),
                 ));
                 options.push((
@@ -277,6 +284,24 @@ fn android_main(app: AndroidApp) {
                 MainEvent::Resume { .. } | MainEvent::GainedFocus => {
                     status_badge = read_status_badge();
                     toast = None;
+                    let mut cur_pkgs: Vec<String> =
+                        apps.iter().map(|a| a.package.clone()).collect();
+                    cur_pkgs.sort_unstable();
+                    let fresh_pkgs = list_launcher_packages(&app, &hidden_apps);
+                    if fresh_pkgs != cur_pkgs {
+                        apps = load_apps(&app, &hidden_apps);
+                        apps_dirty = true;
+                        if apps.is_empty() {
+                            if matches!(focus, FocusZone::Apps(_)) {
+                                focus = FocusZone::Quick(0);
+                            }
+                        } else if let FocusZone::Apps(i) = focus {
+                            if i >= apps.len() {
+                                focus = FocusZone::Apps(apps.len() - 1);
+                            }
+                        }
+                        glide.snap_to(focus_rect_for(focus, quick_items.len()));
+                    }
                     needs_redraw = true;
                 }
                 MainEvent::Destroy => {
@@ -352,6 +377,19 @@ fn android_main(app: AndroidApp) {
                                                                             &t.activity,
                                                                         );
                                                                     }
+                                                                }
+                                                                ModalAction::UninstallApp {
+                                                                    package,
+                                                                    label,
+                                                                } => {
+                                                                    uninstall_package(&app, &package);
+                                                                    toast = Some((
+                                                                        format!(
+                                                                            "Uninstall {}...",
+                                                                            label
+                                                                        ),
+                                                                        Instant::now(),
+                                                                    ));
                                                                 }
                                                                 ModalAction::AppInfo(pkg) => {
                                                                     open_app_info(&app, &pkg);

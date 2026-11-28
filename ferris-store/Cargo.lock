@@ -126,7 +126,7 @@ dependencies = [
 
 [[package]]
 name = "ferris-store"
-version = "0.2.0"
+version = "0.7.0"
 dependencies = [
  "android-activity",
  "fontdue",
