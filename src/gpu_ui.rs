@@ -8,8 +8,6 @@ pub const WIDTH: f32 = 1920.0;
 pub const HEIGHT: f32 = 1080.0;
 pub const APP_COLS: usize = 4;
 
-static FONT_REGULAR_BYTES: &[u8] = include_bytes!("../assets/font-regular.ttf");
-static FONT_BOLD_BYTES: &[u8] = include_bytes!("../assets/font-bold.ttf");
 static FERRIS_PNG_BYTES: &[u8] = include_bytes!("../assets/ferris.png");
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -20,7 +18,7 @@ pub enum FocusZone {
 
 #[derive(Clone)]
 pub enum QuickAction {
-    DirectHdmi(String),
+    DirectHdmi { id: String, connected: bool },
     Inputs,
     Picture,
     Settings,
@@ -35,9 +33,46 @@ pub struct QuickItem {
     pub action: QuickAction,
 }
 
-pub fn build_quick_items(primary_hdmi: Option<&HdmiInput>) -> Vec<QuickItem> {
-    let mut items = Vec::with_capacity(4);
-    if let Some(hdmi) = primary_hdmi {
+#[derive(Clone)]
+pub enum ModalAction {
+    LaunchApp(usize),
+    AppInfo(String),
+    HideApp { package: String, label: String },
+    UnhideAll,
+    Reload,
+}
+
+pub struct ModalMenu {
+    pub title: String,
+    pub subtitle: String,
+    pub options: Vec<(String, ModalAction)>,
+    pub selected: usize,
+}
+
+#[derive(Clone, Copy)]
+pub struct FocusRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub radius: f32,
+}
+
+impl FocusRect {
+    pub fn lerp(a: Self, b: Self, t: f32) -> Self {
+        Self {
+            x: a.x + (b.x - a.x) * t,
+            y: a.y + (b.y - a.y) * t,
+            w: a.w + (b.w - a.w) * t,
+            h: a.h + (b.h - a.h) * t,
+            radius: a.radius + (b.radius - a.radius) * t,
+        }
+    }
+}
+
+pub fn build_quick_items(hdmi_inputs: &[HdmiInput]) -> Vec<QuickItem> {
+    let mut items = Vec::with_capacity(hdmi_inputs.len() + 3);
+    for hdmi in hdmi_inputs {
         let sub = if hdmi.connected {
             "HDMI · Connected"
         } else {
@@ -48,7 +83,10 @@ pub fn build_quick_items(primary_hdmi: Option<&HdmiInput>) -> Vec<QuickItem> {
             subtitle: sub.to_string(),
             detail: format!("Direct HDMI passthrough to {}", hdmi.label),
             accent: [56.0 / 255.0, 189.0 / 255.0, 248.0 / 255.0],
-            action: QuickAction::DirectHdmi(hdmi.id.clone()),
+            action: QuickAction::DirectHdmi {
+                id: hdmi.id.clone(),
+                connected: hdmi.connected,
+            },
         });
     }
     items.push(QuickItem {
@@ -73,6 +111,52 @@ pub fn build_quick_items(primary_hdmi: Option<&HdmiInput>) -> Vec<QuickItem> {
         action: QuickAction::Settings,
     });
     items
+}
+
+pub fn focus_rect_for(focus: FocusZone, quick_count: usize) -> FocusRect {
+    match focus {
+        FocusZone::Quick(idx) => {
+            let n = quick_count.max(1);
+            let gap = 24.0;
+            let card_w = (WIDTH - 192.0 - gap * (n as f32 - 1.0)) / n as f32;
+            FocusRect {
+                x: 96.0 + idx as f32 * (card_w + gap),
+                y: 190.0,
+                w: card_w,
+                h: 104.0,
+                radius: 18.0,
+            }
+        }
+        FocusZone::Apps(idx) => {
+            let gap_x = 28.0;
+            let gap_y = 58.0;
+            let card_w = (WIDTH - 192.0 - gap_x * (APP_COLS as f32 - 1.0)) / APP_COLS as f32;
+            let card_h = 224.0;
+            let row = idx / APP_COLS;
+            let col = idx % APP_COLS;
+            let start_row = row.saturating_sub(1);
+            let vis_row = row - start_row;
+            FocusRect {
+                x: 96.0 + col as f32 * (card_w + gap_x),
+                y: 374.0 + vis_row as f32 * (card_h + gap_y),
+                w: card_w,
+                h: card_h,
+                radius: 18.0,
+            }
+        }
+    }
+}
+
+fn load_system_font(paths: &[&str]) -> Option<Font> {
+    for path in paths {
+        if let Ok(bytes) = std::fs::read(path) {
+            if let Ok(font) = Font::from_bytes(bytes, FontSettings::default()) {
+                log_info(&format!("Loaded system font: {}", path));
+                return Some(font);
+            }
+        }
+    }
+    None
 }
 
 const VERT_SRC: &str = r#"
@@ -369,8 +453,19 @@ impl GpuRenderer {
             let rect_p = link_program(VERT_SRC, RECT_FRAG_SRC);
             let tex_p = link_program(VERT_SRC, TEX_FRAG_SRC);
 
-            let font_reg = Font::from_bytes(FONT_REGULAR_BYTES, FontSettings::default()).ok()?;
-            let font_bold = Font::from_bytes(FONT_BOLD_BYTES, FontSettings::default()).ok()?;
+            // Load Android system Roboto fonts directly (saves ~800 KB APK size!)
+            let font_reg = load_system_font(&[
+                "/system/fonts/Roboto-Regular.ttf",
+                "/system/fonts/NotoSans-Regular.ttf",
+                "/system/fonts/DroidSans.ttf",
+            ])?;
+            let font_bold = load_system_font(&[
+                "/system/fonts/Roboto-Bold.ttf",
+                "/system/fonts/Roboto-Medium.ttf",
+                "/system/fonts/NotoSans-Bold.ttf",
+                "/system/fonts/DroidSans-Bold.ttf",
+                "/system/fonts/Roboto-Regular.ttf",
+            ])?;
 
             let ferris_tex = decode_embedded_png(FERRIS_PNG_BYTES)
                 .map(|(w, h, rgba)| (upload_rgba_texture(w, h, &rgba), w as f32, h as f32));
@@ -415,7 +510,7 @@ impl GpuRenderer {
                 font_bold,
                 ferris_tex,
                 app_textures: Vec::new(),
-                text_cache: HashMap::with_capacity(128),
+                text_cache: HashMap::with_capacity(96),
             })
         }
     }
@@ -454,34 +549,34 @@ impl GpuRenderer {
         }
     }
 
-    pub fn sync_app_textures(&mut self, apps: &[TvApp]) {
+    /// Uploads app banners to Mali GPU textures and IMMEDIATELY frees the CPU RGBA buffers.
+    pub fn sync_app_textures(&mut self, apps: &mut [TvApp]) {
         unsafe {
             for t in self.app_textures.drain(..).flatten() {
                 glDeleteTextures(1, &t);
             }
         }
-        for app in apps {
+        for app in apps.iter_mut() {
             let tex = app
                 .banner
-                .as_ref()
+                .take()
                 .map(|img| upload_rgba_texture(img.width, img.height, &img.data));
             self.app_textures.push(tex);
         }
     }
 
-    /// Renders the animated Ferris boot splash screen (progress in 0.0..=1.0).
     pub fn render_splash(&mut self, progress: f32) {
         if self.surface == EGL_NO_SURFACE {
             return;
         }
-        let alpha = if progress < 0.25 {
-            progress / 0.25
+        let alpha = if progress < 0.22 {
+            progress / 0.22
         } else if progress > 0.78 {
             ((1.0 - progress) / 0.22).max(0.0)
         } else {
             1.0
         };
-        let scale = 0.94 + 0.06 * (progress.min(0.45) / 0.45);
+        let scale = 0.94 + 0.06 * (progress.min(0.4) / 0.4);
 
         unsafe {
             glViewport(0, 0, self.surface_w, self.surface_h);
@@ -502,7 +597,6 @@ impl GpuRenderer {
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
         }
 
-        // Subtle warm Rust-orange halo behind Ferris
         let halo = 420.0 * scale;
         self.draw_rect(
             (WIDTH - halo) * 0.5,
@@ -511,7 +605,7 @@ impl GpuRenderer {
             halo,
             halo * 0.5,
             0.0,
-            [247.0 / 255.0, 76.0 / 255.0, 0.0, 0.10 * alpha],
+            [247.0 / 255.0, 76.0 / 255.0, 0.0, 0.11 * alpha],
             [0.0; 4],
         );
 
@@ -557,15 +651,18 @@ impl GpuRenderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
         quick_items: &[QuickItem],
         apps: &[TvApp],
         focus: FocusZone,
+        glide_rect: FocusRect,
         clock_str: &str,
         date_str: &str,
-        mem_badge: &str,
+        status_badge: &str,
         status_toast: Option<&str>,
+        modal: Option<&ModalMenu>,
     ) {
         if self.surface == EGL_NO_SURFACE {
             return;
@@ -591,10 +688,51 @@ impl GpuRenderer {
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
         }
 
-        self.draw_top_bar(clock_str, date_str, mem_badge);
+        self.draw_top_bar(clock_str, date_str, status_badge);
         self.draw_quick_row(quick_items, focus);
         self.draw_apps_grid(apps, focus);
+
+        // Smoothly gliding 60 FPS focus ring + subtle ambient halo
+        if modal.is_none() {
+            self.draw_rect(
+                glide_rect.x - 7.0,
+                glide_rect.y - 7.0,
+                glide_rect.w + 14.0,
+                glide_rect.h + 14.0,
+                glide_rect.radius + 5.0,
+                0.0,
+                [1.0, 1.0, 1.0, 0.11],
+                [0.0; 4],
+            );
+            self.draw_rect(
+                glide_rect.x,
+                glide_rect.y,
+                glide_rect.w,
+                glide_rect.h,
+                glide_rect.radius,
+                3.4,
+                [0.0; 4],
+                [0.98, 0.99, 1.0, 1.0],
+            );
+            if matches!(focus, FocusZone::Apps(_)) {
+                self.draw_rect(
+                    glide_rect.x + glide_rect.w * 0.5 - 32.0,
+                    glide_rect.y + glide_rect.h - 8.0,
+                    64.0,
+                    4.0,
+                    2.0,
+                    0.0,
+                    [247.0 / 255.0, 76.0 / 255.0, 0.0, 1.0],
+                    [0.0; 4],
+                );
+            }
+        }
+
         self.draw_footer(quick_items, apps, focus, status_toast);
+
+        if let Some(m) = modal {
+            self.draw_modal(m);
+        }
 
         unsafe {
             eglSwapBuffers(self.display, self.surface);
@@ -652,7 +790,7 @@ impl GpuRenderer {
             return (entry.tex, entry.w, entry.h);
         }
 
-        if self.text_cache.len() > 160 {
+        if self.text_cache.len() > 140 {
             let old: Vec<GLuint> = self.text_cache.values().map(|v| v.tex).collect();
             self.text_cache.clear();
             unsafe {
@@ -745,11 +883,10 @@ impl GpuRenderer {
         w
     }
 
-    fn draw_top_bar(&mut self, clock_str: &str, date_str: &str, mem_badge: &str) {
+    fn draw_top_bar(&mut self, clock_str: &str, date_str: &str, status_badge: &str) {
         let left_x = 96.0;
         let top_y = 64.0;
 
-        // Ferris mini crab badge next to title
         let title_x = if let Some((ftex, fw, fh)) = self.ferris_tex {
             let icon_w = 46.0;
             let icon_h = icon_w * (fh / fw);
@@ -764,17 +901,7 @@ impl GpuRenderer {
             );
             left_x + icon_w + 14.0
         } else {
-            self.draw_rect(
-                left_x,
-                top_y + 13.0,
-                15.0,
-                15.0,
-                7.5,
-                0.0,
-                [247.0 / 255.0, 76.0 / 255.0, 0.0, 1.0],
-                [0.0; 4],
-            );
-            left_x + 26.0
+            left_x
         };
 
         let title_w = self.draw_text(
@@ -788,7 +915,7 @@ impl GpuRenderer {
 
         let pill_x = title_x + title_w + 26.0;
         let pill_y = top_y + 2.0;
-        let (badge_tex, bw, bh) = self.get_or_build_text(mem_badge, 17.5, false);
+        let (badge_tex, bw, bh) = self.get_or_build_text(status_badge, 17.5, false);
         let pill_w = (bw + 30.0).max(200.0);
         self.draw_rect(
             pill_x,
@@ -866,39 +993,21 @@ impl GpuRenderer {
             let x = start_x + idx as f32 * (card_w + gap);
             let focused = focus == FocusZone::Quick(idx);
 
-            if focused {
-                self.draw_rect(
-                    x - 6.0,
-                    y - 6.0,
-                    card_w + 12.0,
-                    card_h + 12.0,
-                    22.0,
-                    0.0,
-                    [1.0, 1.0, 1.0, 0.11],
-                    [0.0; 4],
-                );
-                self.draw_rect(
-                    x,
-                    y,
-                    card_w,
-                    card_h,
-                    18.0,
-                    3.0,
-                    [0.105, 0.125, 0.176, 1.0],
-                    [0.97, 0.98, 1.0, 1.0],
-                );
+            let bg = if focused {
+                [0.105, 0.125, 0.176, 1.0]
             } else {
-                self.draw_rect(
-                    x,
-                    y,
-                    card_w,
-                    card_h,
-                    18.0,
-                    1.5,
-                    [0.067, 0.078, 0.114, 0.96],
-                    [0.135, 0.158, 0.220, 1.0],
-                );
-            }
+                [0.067, 0.078, 0.114, 0.96]
+            };
+            self.draw_rect(
+                x,
+                y,
+                card_w,
+                card_h,
+                18.0,
+                1.5,
+                bg,
+                [0.135, 0.158, 0.220, 1.0],
+            );
 
             let [ar, ag, ab] = item.accent;
             let bx = x + 22.0;
@@ -915,6 +1024,20 @@ impl GpuRenderer {
             );
 
             self.draw_quick_icon(&item.action, bx, by, [ar, ag, ab, 1.0]);
+
+            // Green live status dot on connected HDMI inputs
+            if let QuickAction::DirectHdmi { connected: true, .. } = item.action {
+                self.draw_rect(
+                    x + card_w - 28.0,
+                    y + 20.0,
+                    10.0,
+                    10.0,
+                    5.0,
+                    0.0,
+                    [52.0 / 255.0, 211.0 / 255.0, 153.0 / 255.0, 1.0],
+                    [0.0; 4],
+                );
+            }
 
             let title_col = if focused {
                 [0.99, 0.99, 1.0, 1.0]
@@ -935,7 +1058,7 @@ impl GpuRenderer {
 
     fn draw_quick_icon(&mut self, action: &QuickAction, bx: f32, by: f32, col: [f32; 4]) {
         match action {
-            QuickAction::DirectHdmi(_) => {
+            QuickAction::DirectHdmi { .. } => {
                 let (t, tw, th) = self.get_or_build_text("TV", 20.0, true);
                 self.draw_tex(
                     t,
@@ -1006,7 +1129,7 @@ impl GpuRenderer {
 
         if apps.is_empty() {
             self.draw_text(
-                "No TV applications found. Press MENU to refresh.",
+                "No visible apps. Press MENU to unhide or reload.",
                 96.0,
                 420.0,
                 24.0,
@@ -1040,19 +1163,6 @@ impl GpuRenderer {
             let y = start_y + vis_row as f32 * (card_h + gap_y);
             let focused = focus == FocusZone::Apps(idx);
 
-            if focused {
-                self.draw_rect(
-                    x - 8.0,
-                    y - 8.0,
-                    card_w + 16.0,
-                    card_h + 16.0,
-                    24.0,
-                    0.0,
-                    [1.0, 1.0, 1.0, 0.12],
-                    [0.0; 4],
-                );
-            }
-
             self.draw_rect(
                 x,
                 y,
@@ -1068,7 +1178,7 @@ impl GpuRenderer {
                 let tint = if focused {
                     [1.0, 1.0, 1.0, 1.0]
                 } else {
-                    [0.88, 0.88, 0.90, 1.0]
+                    [0.86, 0.87, 0.90, 1.0]
                 };
                 if app.is_wide_banner {
                     self.draw_tex(*tex, x, y, card_w, card_h, 18.0, tint);
@@ -1086,28 +1196,7 @@ impl GpuRenderer {
                 }
             }
 
-            if focused {
-                self.draw_rect(
-                    x,
-                    y,
-                    card_w,
-                    card_h,
-                    18.0,
-                    3.8,
-                    [0.0; 4],
-                    [0.98, 0.99, 1.0, 1.0],
-                );
-                self.draw_rect(
-                    x + card_w * 0.5 - 32.0,
-                    y + card_h - 8.0,
-                    64.0,
-                    4.0,
-                    2.0,
-                    0.0,
-                    [247.0 / 255.0, 76.0 / 255.0, 0.0, 1.0],
-                    [0.0; 4],
-                );
-            } else {
+            if !focused {
                 self.draw_rect(
                     x,
                     y,
@@ -1127,6 +1216,96 @@ impl GpuRenderer {
                 [0.53, 0.57, 0.65, 1.0]
             };
             self.draw_text(&label, x + 6.0, y + card_h + 12.0, 22.0, focused, label_col);
+        }
+    }
+
+    fn draw_modal(&mut self, modal: &ModalMenu) {
+        // Dimmed backdrop
+        self.draw_rect(0.0, 0.0, WIDTH, HEIGHT, 0.0, 0.0, [0.02, 0.025, 0.04, 0.72], [0.0; 4]);
+
+        let row_h = 64.0;
+        let row_gap = 12.0;
+        let mw = 580.0;
+        let mh = 152.0 + modal.options.len() as f32 * (row_h + row_gap) + 28.0;
+        let mx = (WIDTH - mw) * 0.5;
+        let my = (HEIGHT - mh) * 0.5;
+
+        // Modal surface
+        self.draw_rect(
+            mx,
+            my,
+            mw,
+            mh,
+            24.0,
+            1.8,
+            [0.075, 0.088, 0.125, 0.98],
+            [0.24, 0.28, 0.38, 1.0],
+        );
+
+        let title = truncate_label(&modal.title, 28);
+        self.draw_text(&title, mx + 36.0, my + 32.0, 28.0, true, [0.97, 0.98, 1.0, 1.0]);
+        let sub = truncate_label(&modal.subtitle, 44);
+        self.draw_text(&sub, mx + 36.0, my + 70.0, 17.0, false, [0.50, 0.55, 0.65, 1.0]);
+
+        self.draw_rect(
+            mx + 36.0,
+            my + 110.0,
+            mw - 72.0,
+            1.0,
+            0.0,
+            0.0,
+            [0.18, 0.21, 0.29, 1.0],
+            [0.0; 4],
+        );
+
+        let opt_x = mx + 36.0;
+        let opt_w = mw - 72.0;
+        let mut oy = my + 132.0;
+
+        for (idx, (label, _)) in modal.options.iter().enumerate() {
+            let sel = idx == modal.selected;
+            if sel {
+                self.draw_rect(
+                    opt_x,
+                    oy,
+                    opt_w,
+                    row_h,
+                    14.0,
+                    2.6,
+                    [0.14, 0.17, 0.24, 1.0],
+                    [0.97, 0.98, 1.0, 1.0],
+                );
+                // Rust-orange indicator pill on left
+                self.draw_rect(
+                    opt_x + 14.0,
+                    oy + 18.0,
+                    5.0,
+                    28.0,
+                    2.5,
+                    0.0,
+                    [247.0 / 255.0, 76.0 / 255.0, 0.0, 1.0],
+                    [0.0; 4],
+                );
+            } else {
+                self.draw_rect(
+                    opt_x,
+                    oy,
+                    opt_w,
+                    row_h,
+                    14.0,
+                    1.2,
+                    [0.095, 0.11, 0.155, 0.95],
+                    [0.16, 0.19, 0.26, 1.0],
+                );
+            }
+
+            let col = if sel {
+                [0.99, 0.99, 1.0, 1.0]
+            } else {
+                [0.72, 0.77, 0.85, 1.0]
+            };
+            self.draw_text(label, opt_x + 32.0, oy + 19.0, 22.0, sel, col);
+            oy += row_h + row_gap;
         }
     }
 
@@ -1170,7 +1349,7 @@ impl GpuRenderer {
         };
         self.draw_text(&left_text, 96.0, 998.0, 19.0, false, left_col);
 
-        let hints = "D-PAD Navigate   ·   OK Launch   ·   MENU Refresh";
+        let hints = "D-PAD Navigate   ·   OK Launch   ·   MENU Options";
         let (htex, hw, hh) = self.get_or_build_text(hints, 18.0, false);
         self.draw_tex(
             htex,

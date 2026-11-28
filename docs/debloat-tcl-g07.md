@@ -39,7 +39,14 @@ for pkg in \
   adb shell pm disable-user --user 0 "$pkg"
 done
 ```
-*(Note: `com.tcl.ttvs` includes Samba ACR permissions and TCL's OTA update checker. Re-enable briefly only if you want to check for firmware updates. Only disable `com.tcl.android.webview` if `adb shell dumpsys webviewupdate` confirms `com.google.android.webview` is active.)*
+*(Note: `com.tcl.ttvs` includes Samba ACR permissions and TCL's OTA update checker. Re-enable briefly only if you want to check for firmware updates. Only disable `com.tcl.android.webview` if `adb shell dumpsys webviewupdate` confirms `com.google.android.webview` is active. Because `com.tcl.guard` shares `android.uid.system`, TCL's system services may still respawn it after `pm disable-user`; use `adb shell pm uninstall -k --user 0 com.tcl.guard` to keep it stopped—reversible via `adb shell cmd package install-existing com.tcl.guard`.)*
+
+### Extra RAM Win — Duplicate Keyboard
+On TCL G07 EU builds, `com.tcl.inputmethod.international` (~11 MB) is the active default IME (`adb shell ime list -s`), while Gboard (`com.google.android.inputmethod.latin`) idles in RAM at **~42 MB PSS**. Verify your active IME first, then disable the unused one:
+```sh
+adb shell ime list -s
+adb shell pm disable-user --user 0 com.google.android.inputmethod.latin
+```
 
 ### Tier 2 — Stock Google TV Launcher, Ambient Mode & Unused Android Services
 *(Install FerrisTV OS FIRST before disabling `launcherx`!)*

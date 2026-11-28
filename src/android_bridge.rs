@@ -55,6 +55,56 @@ fn jstring_to_rust(env: &mut JNIEnv, obj: JObject) -> Option<String> {
     env.get_string(&jstr).ok().map(|s| s.into())
 }
 
+/// Drops Android's cold-start windowBackground splash drawable once EGL is rendering,
+/// freeing the redundant DecorView bitmap from memory.
+pub fn clear_window_background(app: &AndroidApp) {
+    let Some((vm, activity)) = get_vm_and_activity(app) else {
+        return;
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return;
+    };
+    let res = (|| -> jni::errors::Result<()> {
+        let win = env
+            .call_method(&activity, "getWindow", "()Landroid/view/Window;", &[])?
+            .l()?;
+        if !win.is_null() {
+            let null_obj = JObject::null();
+            env.call_method(
+                &win,
+                "setBackgroundDrawable",
+                "(Landroid/graphics/drawable/Drawable;)V",
+                &[JValue::Object(&null_obj)],
+            )?;
+        }
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = env.exception_clear();
+    }
+}
+
+/// Returns the app's private files directory path (no storage permissions needed).
+pub fn get_files_dir(app: &AndroidApp) -> Option<String> {
+    let (vm, activity) = get_vm_and_activity(app)?;
+    let mut env = vm.attach_current_thread().ok()?;
+    let file_obj = env
+        .call_method(&activity, "getFilesDir", "()Ljava/io/File;", &[])
+        .ok()
+        .and_then(|v| v.l().ok())?;
+    if file_obj.is_null() {
+        let _ = env.exception_clear();
+        return None;
+    }
+    let path_obj = env
+        .call_method(&file_obj, "getAbsolutePath", "()Ljava/lang/String;", &[])
+        .ok()
+        .and_then(|v| v.l().ok())?;
+    let path = jstring_to_rust(&mut env, path_obj);
+    let _ = env.exception_clear();
+    path
+}
+
 fn drawable_to_rgba(env: &mut JNIEnv, drawable: &JObject, w: i32, h: i32) -> Option<RgbaImage> {
     if drawable.is_null() || w <= 0 || h <= 0 {
         return None;
@@ -121,7 +171,6 @@ fn drawable_to_rgba(env: &mut JNIEnv, drawable: &JObject, w: i32, h: i32) -> Opt
         return None;
     }
 
-    // Un-premultiply for standard GL_SRC_ALPHA / GL_ONE_MINUS_SRC_ALPHA blending
     for px in pixels.chunks_exact_mut(4) {
         let a = px[3] as u16;
         if a > 0 && a < 255 {
@@ -138,14 +187,20 @@ fn drawable_to_rgba(env: &mut JNIEnv, drawable: &JObject, w: i32, h: i32) -> Opt
     })
 }
 
-/// Dynamically discovers the primary HDMI passthrough input (and any user custom label)
-/// via Android's `TvInputManager`. Works across TCL, Sony, Hisense, Philips, etc.
-pub fn discover_primary_hdmi(app: &AndroidApp) -> Option<HdmiInput> {
-    let (vm, activity) = get_vm_and_activity(app)?;
-    let mut env = vm.attach_current_thread().ok()?;
+/// Dynamically discovers active HDMI passthrough inputs (up to `max_count`),
+/// deduplicating CEC children against their parent physical HDMI port.
+pub fn discover_hdmi_inputs(app: &AndroidApp, max_count: usize) -> Vec<HdmiInput> {
+    let Some((vm, activity)) = get_vm_and_activity(app) else {
+        return Vec::new();
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return Vec::new();
+    };
 
-    let svc_name = env.new_string("tv_input").ok()?;
-    let tv_mgr = env
+    let Ok(svc_name) = env.new_string("tv_input") else {
+        return Vec::new();
+    };
+    let Some(tv_mgr) = env
         .call_method(
             &activity,
             "getSystemService",
@@ -153,21 +208,30 @@ pub fn discover_primary_hdmi(app: &AndroidApp) -> Option<HdmiInput> {
             &[JValue::Object(&svc_name)],
         )
         .ok()
-        .and_then(|v| v.l().ok())?;
-    if tv_mgr.is_null() {
+        .and_then(|v| v.l().ok())
+    else {
         let _ = env.exception_clear();
-        return None;
+        return Vec::new();
+    };
+    if tv_mgr.is_null() {
+        return Vec::new();
     }
 
-    let list = env
+    let Some(list) = env
         .call_method(&tv_mgr, "getTvInputList", "()Ljava/util/List;", &[])
         .ok()
-        .and_then(|v| v.l().ok())?;
-    if list.is_null() {
+        .and_then(|v| v.l().ok())
+    else {
         let _ = env.exception_clear();
-        return None;
+        return Vec::new();
+    };
+    if list.is_null() {
+        return Vec::new();
     }
-    let size = env.call_method(&list, "size", "()I", &[]).ok()?.i().ok()?;
+    let Ok(size) = env.call_method(&list, "size", "()I", &[]).and_then(|v| v.i()) else {
+        let _ = env.exception_clear();
+        return Vec::new();
+    };
 
     struct RawInput {
         id: String,
@@ -287,14 +351,10 @@ pub fn discover_primary_hdmi(app: &AndroidApp) -> Option<HdmiInput> {
         });
     }
 
-    if hdmi_candidates.is_empty() {
-        return None;
-    }
-
-    // Resolve best human label (prefer custom label on input or its parent HDMI port)
-    let mut scored: Vec<(u8, HdmiInput)> = hdmi_candidates
+    let mut scored: Vec<(u8, String, HdmiInput)> = hdmi_candidates
         .into_iter()
         .map(|c| {
+            let port_key = c.parent_id.clone().unwrap_or_else(|| c.id.clone());
             let parent_custom = c
                 .parent_id
                 .as_ref()
@@ -305,15 +365,15 @@ pub fn discover_primary_hdmi(app: &AndroidApp) -> Option<HdmiInput> {
                 .custom_label
                 .or(parent_custom)
                 .or(c.label)
-                .unwrap_or_else(|| "HDMI 1".to_string());
+                .unwrap_or_else(|| "HDMI".to_string());
 
-            // Highest priority: connected CEC child with custom label > connected with custom > connected > any
             let score = (if c.connected { 4 } else { 0 })
                 + (if has_custom { 2 } else { 0 })
                 + (if c.is_cec_child { 1 } else { 0 });
 
             (
                 score,
+                port_key,
                 HdmiInput {
                     id: c.id,
                     label: display_label,
@@ -324,10 +384,26 @@ pub fn discover_primary_hdmi(app: &AndroidApp) -> Option<HdmiInput> {
         .collect();
 
     scored.sort_by(|a, b| b.0.cmp(&a.0));
-    scored.into_iter().next().map(|(_, item)| item)
+
+    let mut seen_ports = HashSet::new();
+    let mut results = Vec::new();
+    for (_, port_key, item) in scored {
+        if !seen_ports.insert(port_key) {
+            continue;
+        }
+        // Only show extra HDMI tiles beyond the primary if they are actually connected
+        if !results.is_empty() && !item.connected {
+            continue;
+        }
+        results.push(item);
+        if results.len() >= max_count {
+            break;
+        }
+    }
+    results
 }
 
-pub fn load_apps(app: &AndroidApp) -> Vec<TvApp> {
+pub fn load_apps(app: &AndroidApp, hidden: &HashSet<String>) -> Vec<TvApp> {
     let mut out = Vec::new();
     let Some((vm, activity)) = get_vm_and_activity(app) else {
         return out;
@@ -353,6 +429,9 @@ pub fn load_apps(app: &AndroidApp) -> Vec<TvApp> {
     seen.insert("dev.ferristv.os".to_string());
     seen.insert("dev.rusthome.tv".to_string());
     seen.insert("com.tcl.initsetup".to_string());
+    for pkg in hidden {
+        seen.insert(pkg.clone());
+    }
 
     let categories = [
         "android.intent.category.LEANBACK_LAUNCHER",
@@ -576,6 +655,52 @@ pub fn launch_action(app: &AndroidApp, action_name: &str) -> bool {
             "android/content/Intent",
             "(Ljava/lang/String;)V",
             &[JValue::Object(&action)],
+        )?;
+        env.call_method(
+            &intent,
+            "addFlags",
+            "(I)Landroid/content/Intent;",
+            &[JValue::Int(FLAG_ACTIVITY_NEW_TASK)],
+        )?;
+        env.call_method(
+            &activity,
+            "startActivity",
+            "(Landroid/content/Intent;)V",
+            &[JValue::Object(&intent)],
+        )?;
+        Ok(())
+    })();
+
+    if res.is_err() {
+        let _ = env.exception_clear();
+        return false;
+    }
+    true
+}
+
+pub fn open_app_info(app: &AndroidApp, package: &str) -> bool {
+    let Some((vm, activity)) = get_vm_and_activity(app) else {
+        return false;
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return false;
+    };
+
+    let res = (|| -> jni::errors::Result<()> {
+        let uri_str = env.new_string(format!("package:{}", package))?;
+        let uri = env
+            .call_static_method(
+                "android/net/Uri",
+                "parse",
+                "(Ljava/lang/String;)Landroid/net/Uri;",
+                &[JValue::Object(&uri_str)],
+            )?
+            .l()?;
+        let action = env.new_string("android.settings.APPLICATION_DETAILS_SETTINGS")?;
+        let intent = env.new_object(
+            "android/content/Intent",
+            "(Ljava/lang/String;Landroid/net/Uri;)V",
+            &[JValue::Object(&action), JValue::Object(&uri)],
         )?;
         env.call_method(
             &intent,

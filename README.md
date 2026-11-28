@@ -4,17 +4,20 @@ An ultra-minimal, **100% pure-Rust** shell / home launcher for Android TV & Goog
 
 - **Zero Java / Kotlin / Flutter / DEX bytecode** (`android:hasCode="false"` — just a native Rust `cdylib` inside an APK)
 - **Zero Internet permission** — requests only `QUERY_ALL_PACKAGES` to list installed apps
-- **~1.7 MB** per-ABI APK (`armeabi-v7a` & `arm64-v8a`, or 3.6 MB universal)
-- **~2.7 ms/frame** on a budget 2 GB Realtek/Mali TV (locked 60 FPS), **0.0% idle CPU**
+- **641 KB** (`armeabi-v7a`) / **845 KB** (`arm64-v8a`) / **1.4 MB** universal APK — loads Android's native system Roboto fonts at runtime
+- **~3 ms/frame** on a budget 2 GB Realtek/Mali TV with **60 FPS cubic focus-glide** animations and **0.0% idle CPU**
 - **Ferris startup splash** on cold boot + Ferris badge in the header
-- **Dynamic HDMI input discovery** via Android's `TvInputManager` (automatically surfaces your connected HDMI device and its custom label, e.g. Apple TV / PS5)
+- **Dynamic HDMI input discovery** via Android's `TvInputManager` (live green connected indicator + custom labels like Apple TV / PS5)
+- **Built-in `MENU` modal** — hide/unhide apps persistently, jump straight to Android App Info / Uninstall, or reload apps & HDMI inputs from your remote
 
 ![FerrisTV OS running on TCL Google TV](docs/screenshot-home.png)
 
 <details>
-<summary>Ferris boot splash screenshot</summary>
+<summary>Ferris boot splash & in-app MENU options modal</summary>
 
 ![FerrisTV OS boot splash](docs/screenshot-splash.png)
+
+![FerrisTV OS options modal](docs/screenshot-menu.png)
 
 </details>
 
@@ -24,14 +27,15 @@ An ultra-minimal, **100% pure-Rust** shell / home launcher for Android TV & Goog
 
 Stock Google TV on a 2 GB Smart TV routinely burns **~550+ MB** of RAM just on the ad-filled Home screen (`launcherx`) and Ambient Mode (`dreamx`), plus OEM telemetry and recommendation services.
 
-FerrisTV OS replaces the TV home shell with a single self-contained native binary:
+FerrisTV OS replaces the TV home shell with a sub-1 MB native Rust binary:
 
-| Metric (measured on TCL G07, 2 GB RAM, 32-bit ARMv7) | Stock Google TV Home + Ambient | FerrisTV OS |
+| Metric (measured on TCL G07, 2 GB RAM, 32-bit ARMv7) | Stock Google TV Home + Ambient | FerrisTV OS v0.5 |
 |---|---|---|
+| APK size (`armeabi-v7a`) | ~100+ MB system stack | **641 KB** |
 | Render engine | Android Views / Web / Ads | Pure Rust + OpenGL ES 2.0 SDF shaders |
-| Frame time on D-pad navigation | Laggy / GC stutters | **2.6 – 4.0 ms** (60 FPS) |
+| Frame time on D-pad navigation | Laggy / GC stutters | **~2.7 – 3.1 ms** (60 FPS cubic glide) |
 | Idle CPU | Background sync & ad refresh | **0.0%** (event-driven redraws) |
-| Memory footprint | ~545 MB combined RSS | **~52 MB PSS** (~0.7 MB Dalvik) |
+| Available TV RAM after debloat | ~700 MB free | **~930 MB free** (on 2 GB TV) |
 | Network permissions | Full Internet + Ad ID | **None** |
 
 ---
@@ -52,19 +56,19 @@ adb shell cmd package set-home-activity --user 0 dev.ferristv.os/android.app.Nat
 > **Note for Google TV (Android 11+):** If the physical **Home** button still opens stock Google TV or `setupwraith/.RecoveryActivity`, see [docs/debloat-tcl-g07.md](docs/debloat-tcl-g07.md) for safe instructions (including the important Wi-Fi ownership check before disabling `setupwraith`).
 
 ### Remote Controls
-- **D-Pad:** Navigate quick controls and app grid
+- **D-Pad:** Navigate quick controls and app grid (60 FPS GPU focus glide)
 - **OK / Enter:** Launch app, HDMI input, or system screen
-- **MENU:** Reload installed apps and HDMI inputs (e.g., right after sideloading an APK)
-- **BACK:** Return focus to top-left
+- **MENU / INFO:** Open context options modal (Launch, App Info / Uninstall, Hide/Unhide App, Reload)
+- **BACK:** Close modal or return focus to top-left
 
 ---
 
 ## Architecture
 
-- [`src/lib.rs`](src/lib.rs): `NativeActivity` event loop (`android-activity`), D-pad navigation, 60 FPS Ferris boot splash, 0% idle CPU event-driven redraws.
+- [`src/lib.rs`](src/lib.rs): `NativeActivity` event loop (`android-activity`), 60 FPS cubic ease-out focus glide, Ferris boot splash, persistent hidden-app store, and 0% idle CPU event-driven redraws.
 - [`src/gles.rs`](src/gles.rs): Direct FFI bindings to Android's system `libEGL`, `libGLESv2`, and `liblog`.
-- [`src/gpu_ui.rs`](src/gpu_ui.rs): Three tiny GLSL ES 1.00 shaders (ambient radial background, SDF rounded rectangles with crisp anti-aliased borders/glows, and SDF-clipped GPU textures for banners, cached `fontdue` text, and Ferris).
-- [`src/android_bridge.rs`](src/android_bridge.rs): Defensive JNI calls to Android's `PackageManager` (apps + banners/icons) and `TvInputManager` (dynamic HDMI passthrough input & custom label discovery).
+- [`src/gpu_ui.rs`](src/gpu_ui.rs): Three tiny GLSL ES 1.00 shaders (ambient radial background, SDF rounded rectangles with crisp anti-aliased borders/glows, and SDF-clipped GPU textures for banners, cached system Roboto `fontdue` text, and Ferris). Immediately drops CPU banner buffers after GPU upload.
+- [`src/android_bridge.rs`](src/android_bridge.rs): Defensive JNI calls to Android's `PackageManager`, `TvInputManager` (multi-HDMI discovery & custom labels), `Window.setBackgroundDrawable(null)`, and `APPLICATION_DETAILS_SETTINGS`.
 - [`android/AndroidManifest.xml`](android/AndroidManifest.xml): `android:hasCode="false"`, Ferris cold-start `windowBackground` theme, `QUERY_ALL_PACKAGES` only.
 
 ---
@@ -98,4 +102,4 @@ export ANDROID_SDK_ROOT=/path/to/android-sdk
 
 - Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT License](LICENSE-MIT) at your option.
 - **Ferris** the Rust crab artwork is CC0 / Public Domain from [rustacean.net](https://rustacean.net/).
-- Embedded UI fonts are Liberation Sans (SIL OFL / Liberation Font License).
+- UI typography is loaded dynamically from Android's built-in system fonts (`/system/fonts/Roboto-*.ttf`).
